@@ -172,8 +172,19 @@ def _emit(rows, as_json):
     return 0 if passed else 1
 
 
+def _auth_timeout(error):
+    return _finding(
+        "Google Cloud",
+        f"gcloud timed out after {error.timeout}s.",
+        "error",
+        "Run gcloud auth list, then retry.",
+    )
+
+
 def configuration_error(error, as_json):
     """Use the same output format for configuration and provider failures."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return _emit([_auth_timeout(error)], as_json)
     if isinstance(error, config.ContextError):
         return _emit([_finding("Google Cloud", str(error), "error", error.fix)], as_json)
     return _emit(
@@ -268,14 +279,7 @@ def run(args, settings, repo):
         rows.append(_finding("Google Cloud", str(exc), "error", exc.fix))
         return _emit(rows, args.json)
     except subprocess.TimeoutExpired as exc:
-        rows.append(
-            _finding(
-                "Google Cloud",
-                f"gcloud timed out after {exc.timeout}s.",
-                "error",
-                "Run gcloud auth list, then retry.",
-            )
-        )
+        rows.append(_auth_timeout(exc))
         return _emit(rows, args.json)
     except ERRORS as exc:
         rows.append(_finding("Google Cloud", str(exc), "error", "gcloud auth login"))

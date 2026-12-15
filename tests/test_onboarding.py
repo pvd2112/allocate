@@ -101,9 +101,16 @@ class Onboarding(unittest.TestCase):
             "refresh",
             side_effect=subprocess.TimeoutExpired("gcloud", 30),
         ):
-            (finding,) = self.cli_result("doctor", "gcp")["checks"]
-        self.assertIn("timed out", finding["detail"])
-        self.assertIn("retry", finding["fix"])
+            for command in (("doctor", "gcp"), ("cpu", "--plan")):
+                with self.subTest(command=command):
+                    (finding,) = self.cli_result(*command)["checks"]
+                    self.assertIn("timed out", finding["detail"])
+                    self.assertIn("retry", finding["fix"])
+            parser, args = self.cli["parse_cli"](["release", "cpu"])
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self.cli["dispatch"](parser, args), 1)
+            self.assertIn("gcloud auth list", output.getvalue())
+            self.assertNotIn("login", output.getvalue())
 
     def test_bad_option_combination(self):
         with self.assertRaises(SystemExit) as stop, redirect_stderr(io.StringIO()):

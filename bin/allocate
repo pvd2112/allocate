@@ -529,9 +529,13 @@ def dispatch(cli, args):
         args.nat = args.nat or settings.nat
         args.image = args.image or settings.image
         args.machine = getattr(args, "machine", None) or options.get("machine")
+    try:
+        cloud = Cloud(settings)
+    except subprocess.TimeoutExpired as error:
+        return onboarding.configuration_error(error, getattr(args, "json", False))
+    if launching:
         with tempfile.TemporaryDirectory() as directory:
-            return launch(args, Cloud(settings), Path(directory))
-    cloud = Cloud(settings)
+            return launch(args, cloud, Path(directory))
     if args.kind == "image":
         return images.run(cloud, args)
     if args.kind == "save":
