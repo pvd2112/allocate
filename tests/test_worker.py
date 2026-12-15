@@ -277,7 +277,8 @@ class GitWorker(unittest.TestCase):
         ):
             preempt.save_project("demo")
 
-    def test_backup_checks_identity_and_upload_integrity(self):
+    def _recovery_client(self):
+        """Attach a test worker identity and leave the upload command to the test."""
         client = self.enterContext(patch.object(preempt, "Cloud")).return_value
         account = "worker@example.invalid"
         client.account = client.service_account = account
@@ -293,7 +294,12 @@ class GitWorker(unittest.TestCase):
                 preempt, "metadata", side_effect=lambda name: (values[name], None)
             )
         )
+        self.enterContext(patch("allocator.metadata.read", preempt.metadata))
         self.enterContext(patch.object(preempt, "verify_bucket"))
+        return client
+
+    def test_backup_checks_identity_and_upload_integrity(self):
+        client = self._recovery_client()
         original = subprocess.run
         uploads = []
         checksum = {}
@@ -317,12 +323,46 @@ class GitWorker(unittest.TestCase):
         )
         self.assertEqual(len(uploads), 1)
         self.assertIn("--project=demo-project", uploads[0])
-        self.assertIn("--account=" + account, uploads[0])
+        self.assertIn("--account=" + client.service_account, uploads[0])
         self.assertIn("--if-generation-match=0", uploads[0])
         client.account = "other@example.invalid"
         with self.assertRaisesRegex(RuntimeError, "attached service account"):
             preempt.save_here()
         self.assertEqual(len(uploads), 1)
+
+    def test_upload_reports_only_known_permission_denials(self):
+        client = self._recovery_client()
+        original = subprocess.run
+
+        def dispatch(args, **kwargs):
+            if args[0] == "git":
+                return original(args, **kwargs)
+            self.assertEqual(args[:3], ["gcloud", "storage", "cp"])
+            return subprocess.CompletedProcess(
+                args, 1, stderr=b"secret\xff\n" + detail.encode()
+            )
+
+        self.enterContext(patch.object(preempt.subprocess, "run", side_effect=dispatch))
+        for detail, permission in (
+            ("does not have storage.objects.list access", "storage.objects.list"),
+            ("Permission 'storage.objects.create' denied", "storage.objects.create"),
+            ("Permission 'storage.objects.get' denied", "storage.objects.get"),
+            ("Permission 'storage.objects.delete' denied", None),
+            ("storage.objects.list succeeded, then network failed", None),
+        ):
+            with self.subTest(detail=detail):
+                with self.assertRaises(RuntimeError) as error:
+                    preempt.save_here()
+                message = str(error.exception)
+                self.assertNotIn("secret", message)
+                self.assertIn("gs://original-bucket", message)
+                if permission:
+                    self.assertIn(
+                        f"grant {permission} to {client.service_account}", message
+                    )
+                else:
+                    self.assertNotIn("storage.objects.", message)
+                    self.assertIn("allocate doctor viper", message)
 
 
 class Workers(unittest.TestCase):

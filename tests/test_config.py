@@ -173,13 +173,9 @@ accelerator = "L4"
         self.assertEqual((s.project, s.account), ("cli-project", "active@example.org"))
 
     def test_offline_diagnostics_and_client_guard(self):
-        for failure in (
-            FileNotFoundError(),
-            subprocess.CalledProcessError(1, "gcloud"),
-        ):
-            self.command.side_effect = failure
-            s = config.resolve()
-            self.assertEqual((s.project, s.account, s.service_account), ("", "", ""))
+        self.command.side_effect = FileNotFoundError()
+        s = config.resolve()
+        self.assertEqual((s.project, s.account, s.service_account), ("", "", ""))
         self.command.reset_mock()
         for settings in (
             s,
@@ -189,6 +185,18 @@ accelerator = "L4"
             with self.assertRaisesRegex(ValueError, "project and account"):
                 cloud.Cloud(settings)
         self.command.assert_not_called()
+
+    def test_unavailable_context_is_distinct_from_unset(self):
+        for result in ("{}", '{"core":{"account":"(unset)"}}'):
+            self.command.return_value = result
+            self.assertEqual(config.resolve(), config.Settings())
+        for output in ("unknown", "[]", '{"core":[]}'):
+            with self.subTest(output=output), self.assertRaises(config.ContextError):
+                self.command.return_value = output
+                config.resolve()
+        self.command.side_effect = subprocess.CalledProcessError(1, "gcloud")
+        with self.assertRaisesRegex(config.ContextError, "gcloud config list failed"):
+            config.resolve()
 
     def test_invalid_values(self):
         for entry in (
@@ -272,6 +280,7 @@ account = "test-team"
             "projects/first-project/locations/us-west1/workflows/allocate-nat-cleanup",
         )
         for client, invocation in zip((a, b), self.command.call_args_list, strict=True):
+            self.assertGreater(invocation.kwargs["timeout"], 0)
             self.assertEqual(
                 invocation.args[0],
                 [

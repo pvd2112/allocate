@@ -4,6 +4,7 @@ import io
 import json
 import os
 import runpy
+import subprocess
 import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
@@ -24,6 +25,7 @@ class Onboarding(unittest.TestCase):
         self.enterContext(chdir(self.home))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
         self.cli = runpy.run_path(str(CLI))
+        self.read_context = config._context
         self.context = self.enterContext(
             patch.object(
                 config,
@@ -57,6 +59,51 @@ class Onboarding(unittest.TestCase):
             self.assertTrue(self.cli_result("doctor", "git", "--push")["ok"])
         self.assertTrue(probe.call_args.kwargs["push"])
         self.context.assert_not_called()
+
+    def test_slow_discovery_never_claims_missing_identity_or_prompts(self):
+        self.context.side_effect = self.read_context
+        with (
+            patch(
+                "subprocess.check_output",
+                side_effect=subprocess.TimeoutExpired("gcloud", 30),
+            ),
+            patch("builtins.input", side_effect=AssertionError("unexpected sign-in")),
+            patch("sys.stdin.isatty", return_value=True),
+            patch.object(gcp_setup, "initialize") as setup,
+        ):
+            for command in (("doctor", "gcp"), ("init", "--admin"), ("cpu", "--plan")):
+                with self.subTest(command=command):
+                    result = self.cli_result(*command)
+                    self.assertFalse(result["ok"])
+                    (finding,) = result["checks"]
+                    self.assertIn("gcloud config list timed out", finding["detail"])
+                    self.assertIn("retry", finding["fix"])
+            parser, args = self.cli["parse_cli"](["init"])
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self.cli["dispatch"](parser, args), 1)
+            self.assertIn("gcloud config list timed out", output.getvalue())
+            self.assertNotIn("login", output.getvalue())
+            setup.assert_not_called()
+            self.assertFalse((self.home / ".config").exists())
+
+    def test_missing_sdk_and_unset_account_have_distinct_fixes(self):
+        self.context.return_value = {}
+        with patch("shutil.which", return_value=None):
+            (finding,) = self.cli_result("doctor", "gcp")["checks"]
+            self.assertIn("Install gcloud", finding["detail"])
+        with patch("shutil.which", return_value="/usr/bin/gcloud"):
+            result = self.cli_result("doctor", "gcp")
+            self.assertIn("gcloud auth login", [v["fix"] for v in result["checks"]])
+
+    def test_auth_timeout_uses_retry_instead_of_login(self):
+        with patch.object(
+            onboarding.Cloud,
+            "refresh",
+            side_effect=subprocess.TimeoutExpired("gcloud", 30),
+        ):
+            (finding,) = self.cli_result("doctor", "gcp")["checks"]
+        self.assertIn("timed out", finding["detail"])
+        self.assertIn("retry", finding["fix"])
 
     def test_bad_option_combination(self):
         with self.assertRaises(SystemExit) as stop, redirect_stderr(io.StringIO()):

@@ -13,7 +13,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,19 +20,9 @@ sys.path.insert(0, str(ROOT))
 from allocator import progress
 from allocator.cloud import Cloud
 from allocator.environment import viper_bucket
-from allocator.project import STORAGE, verify_bucket
-
-METADATA = "http://metadata.google.internal/computeMetadata/v1/"
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-def metadata(path):
-    """Read a value and its change token directly from the VM metadata server."""
-    request = urllib.request.Request(
-        METADATA + path, headers={"Metadata-Flavor": "Google"}
-    )
-    with OPENER.open(request, timeout=65) as response:
-        return response.read().decode().strip(), response.headers.get("ETag")
+from allocator.metadata import read as metadata
+from allocator.metadata import worker_project_number
+from allocator.project import RECOVERY_PERMISSIONS, STORAGE, verify_bucket
 
 
 def wait():
@@ -102,15 +91,8 @@ def snapshot(repo, revision, directory):
 def backup(repo, revision, bucket, *, dry_run=False):
     """Verify the attached identity and bucket before creating an immutable archive."""
     cloud = Cloud()
-    if (
-        cloud.account != cloud.service_account
-        or cloud.service_account
-        != metadata("instance/service-accounts/default/email")[0]
-        or cloud.project != metadata("project/project-id")[0]
-    ):
-        raise RuntimeError("Expected the VM project and attached service account")
     progress.stage("Checking the recovery bucket")
-    owner, _ = metadata("project/numeric-project-id")
+    owner = worker_project_number(cloud)
     verify_bucket(bucket, cloud.call(STORAGE + "/" + bucket), owner)
     vm, _ = metadata("instance/name")
     key = f"allocate/recovery/{vm}/{time.time_ns()}.tar.gz"
@@ -143,7 +125,20 @@ def backup(repo, revision, bucket, *, dry_run=False):
             check=False,
         )
         if result.returncode:
-            raise RuntimeError(f"Upload failed to {target}")
+            # Only surface known permission names. gcloud output may contain secrets.
+            detail = (result.stderr or b"").decode(errors="replace")
+            for permission in RECOVERY_PERMISSIONS:
+                if (
+                    f"Permission '{permission}' denied" in detail
+                    or f"does not have {permission} access" in detail
+                ):
+                    raise RuntimeError(
+                        "Recovery upload denied. Ask an administrator to grant "
+                        f"{permission} to {cloud.service_account} on gs://{bucket}."
+                    )
+            raise RuntimeError(
+                f"Upload failed to {target}. Run allocate doctor viper on the worker."
+            )
         progress.stage("Verifying the uploaded archive")
         obj = cloud.call(f"{STORAGE}/{bucket}/o/" + key.replace("/", "%2F"))
         if (

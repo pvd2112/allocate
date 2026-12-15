@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlencode
 
-from . import progress
+from . import metadata, progress
 from .capacity_advisor import Request, plan
 from .cloud import ApiError, error_message
 from .environment import valid_bucket_name
@@ -20,6 +20,12 @@ from .leases import IMAGES, admit, release
 
 ROOT = Path(__file__).resolve().parents[1]
 STORAGE = "https://storage.googleapis.com/storage/v1/b"
+RECOVERY_PERMISSIONS = (
+    "storage.buckets.get",
+    "storage.objects.get",
+    "storage.objects.create",
+    "storage.objects.list",
+)
 DEBIAN = "projects/debian-cloud/global/images/family/debian-12"
 MANIFESTS = ("pyproject.toml", "uv.lock", ".python-version")
 RECIPE = ("build_image.sh", "claim_image.sh", "install_uv.sh", "check_image.sh")
@@ -27,13 +33,35 @@ SLUG = r"[a-z][a-z0-9-]{0,27}"
 IMAGE_NAME = re.compile(rf"(?P<family>allocate-(?P<slug>{SLUG})-cpu)-[0-9a-f]{{16}}")
 
 
+class ProjectIdentityError(RuntimeError):
+    """The selected project's number could not be established."""
+
+
+def project_number(cloud):
+    """Use verified VM identity on workers and Resource Manager elsewhere."""
+    worker = cloud.service_account and cloud.account == cloud.service_account
+    try:
+        if worker:
+            return metadata.worker_project_number(cloud)
+        info = cloud.call(
+            f"https://cloudresourcemanager.googleapis.com/v1/projects/{cloud.project}"
+        )
+        number = str(info["projectNumber"])
+        if not number.isascii() or not number.isdecimal():
+            raise ValueError("Invalid project number")
+        return number
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
+        source = "VM metadata" if worker else "Cloud Resource Manager"
+        raise ProjectIdentityError(
+            f"Could not verify project {cloud.project} through {source}. {error}"
+        ) from error
+
+
 def bucket(cloud, name):
     """Create a missing private VIPER bucket and verify its ownership and policy."""
     if not valid_bucket_name(name):
         raise ValueError("Expected a GCS bucket name in viper.toml")
-    owner = cloud.call(
-        "https://cloudresourcemanager.googleapis.com/v1/projects/" + cloud.project
-    )["projectNumber"]
+    owner = project_number(cloud)
     url = f"{STORAGE}/{name}"
     info = cloud.call(url, missing=True)
     if info is None:

@@ -8,8 +8,10 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
-from allocator import environment, project, viper_setup
+from allocator import environment, metadata, project, viper_setup
+from allocator.cloud import ApiError
 
 CONFIG = """# keep this comment
 [storage]
@@ -121,17 +123,38 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(any("testPermissions" in path for _, path in self.cloud.calls))
         self.assertEqual(rows["VIPER recovery"]["status"], "warning")
 
+    def _as_worker(self):
+        self.cloud.account = self.cloud.service_account
+        values = {
+            "instance/service-accounts/default/email": self.cloud.account,
+            "project/project-id": self.cloud.project,
+            "project/numeric-project-id": "42",
+        }
+        self.enterContext(
+            patch.object(
+                metadata, "read", side_effect=lambda path: (values[path], None)
+            )
+        )
+        return values
+
     def test_worker_permission_check_without_object_io(self):
         self.path.write_text(CONFIG)
         viper_setup.initialize(self.repo, self.cloud, apply=True)
         self.cloud.calls.clear()
-        self.cloud.account = self.cloud.service_account
+        self._as_worker()
         self.cloud.permissions = ["storage.buckets.get", "storage.objects.get"]
         rows = self.check_rows(viper_setup.inspect(self.repo, self.cloud))
         self.assertEqual(rows["VIPER worker"]["status"], "error")
         self.assertIn("storage.objects.create", rows["VIPER worker"]["detail"])
         self.cloud.permissions.append("storage.objects.create")
         rows = self.check_rows(viper_setup.inspect(self.repo, self.cloud))
+        self.assertEqual(rows["VIPER worker"]["status"], "error")
+        self.assertEqual(rows["VIPER worker"]["detail"], "Missing storage.objects.list")
+        self.cloud.permissions.append("storage.objects.list")
+        rows = self.check_rows(viper_setup.inspect(self.repo, self.cloud))
+        self.assertFalse(any("resourcemanager" in path for _, path in self.cloud.calls))
+        query = parse_qs(urlparse(self.cloud.calls[-1][1]).query)
+        self.assertCountEqual(query["permissions"], self.cloud.permissions)
         self.assertEqual(rows["VIPER worker"]["status"], "ok")
         self.assertEqual(rows["VIPER recovery"]["status"], "warning")
         self.assertTrue(
@@ -157,6 +180,55 @@ class SetupTests(unittest.TestCase):
                 self.assertIn(rows["VIPER config"]["status"], ("warning", "error"))
                 self.assertEqual(self.path.read_text(), source)
                 self.assertFalse(self.cloud.calls)
+
+    def test_worker_rejects_unrelated_or_invalid_metadata(self):
+        self.path.write_text(CONFIG)
+        viper_setup.initialize(self.repo, self.cloud, apply=True)
+        values = self._as_worker()
+        for key, value in (
+            ("instance/service-accounts/default/email", "other"),
+            ("project/project-id", "unrelated-project"),
+            ("project/numeric-project-id", "invalid"),
+        ):
+            with self.subTest(key=key), patch.dict(values, {key: value}):
+                self.cloud.calls.clear()
+                rows = self.check_rows(viper_setup.inspect(self.repo, self.cloud))
+                self.assertEqual(rows["VIPER project"]["status"], "error")
+                self.assertNotIn("VIPER worker", rows)
+                self.assertNotIn("VIPER bucket", rows)
+                self.assertTrue(all(method == "GET" for method, _ in self.cloud.calls))
+        values["project/numeric-project-id"] = "99"
+        rows = self.check_rows(viper_setup.inspect(self.repo, self.cloud))
+        self.assertEqual(rows["VIPER bucket"]["status"], "error")
+
+    def test_project_denial_does_not_implicate_the_bucket(self):
+        self.path.write_text(CONFIG)
+        for apply in (True, False):
+            for worker in (True, False):
+                self.cloud.account = (
+                    self.cloud.service_account if worker else "operator"
+                )
+                denial = ApiError(403, "access denied")
+                replies = [] if apply else [{"projectNumber": "42"}]
+                if not worker:
+                    replies.append(denial)
+                with (
+                    self.subTest(apply=apply, worker=worker),
+                    patch.object(
+                        metadata, "read", side_effect=TimeoutError("timed out")
+                    ),
+                    patch.object(self.cloud, "call", side_effect=replies),
+                ):
+                    rows = self.check_rows(
+                        viper_setup.initialize(self.repo, self.cloud, apply=apply)
+                    )
+                    finding = rows["VIPER project"]
+                    self.assertEqual(finding["status"], "error")
+                    self.assertIn(
+                        "VM metadata" if worker else "Resource Manager",
+                        finding["detail"],
+                    )
+                    self.assertNotIn("VIPER bucket", rows)
 
     def test_foreign_bucket_blocks_config(self):
         self.cloud.info = {"projectNumber": "99", "name": "foreign"}

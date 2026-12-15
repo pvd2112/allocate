@@ -55,6 +55,12 @@ class Settings:
             )
 
 
+class ContextError(ValueError):
+    """gcloud could not establish whether an account or project is configured."""
+
+    fix = "Run gcloud config list, then retry."
+
+
 def _context():
     """Read the active local gcloud core settings without prompting."""
     try:
@@ -64,13 +70,24 @@ def _context():
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=10,
+            timeout=30,
         )
         data = json.loads(output)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except FileNotFoundError:
+        # Offline diagnostics handle a missing SDK separately.
         return {}
-    core = data.get("core") if isinstance(data, dict) else None
-    return core if isinstance(core, dict) else {}
+    except subprocess.TimeoutExpired as exc:
+        raise ContextError(
+            f"gcloud config list timed out after {exc.timeout}s."
+        ) from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ContextError("gcloud config list failed.") from exc
+    except ValueError as exc:
+        raise ContextError("gcloud config list returned invalid JSON.") from exc
+    core = data.get("core", {}) if isinstance(data, dict) else None
+    if not isinstance(core, dict):
+        raise ContextError("gcloud config list returned an invalid configuration.")
+    return core
 
 
 _NAME = r"[a-z][a-z0-9-]{0,61}[a-z0-9]|[a-z]"

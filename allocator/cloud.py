@@ -66,6 +66,7 @@ class Cloud:
             text=True,
             stdin=subprocess.DEVNULL,
             env={**os.environ, "CLOUDSDK_CORE_DISABLE_PROMPTS": "1"},
+            timeout=60,
         ).strip()
 
     def call(self, path, method="GET", body=None, *, missing=False):

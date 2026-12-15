@@ -9,7 +9,7 @@ from pathlib import Path
 from .worker import credential_free_remote
 
 
-def _probe(repo, *args):
+def _probe(repo, *args, missing_ok=False):
     """Return trimmed stdout or a safe failure reason, withholding command stderr."""
     env = dict(
         os.environ,
@@ -41,6 +41,9 @@ def _probe(repo, *args):
         return None, f"{args[0]} unavailable"
     except OSError:
         return None, f"Cannot run {args[0]}"
+    if missing_ok and result.returncode == 1:
+        # These read-only Git probes use 1 for an absent key or reference.
+        return "", ""
     if result.returncode:
         return None, f"{args[0]} check failed"
     return result.stdout.strip(), ""
@@ -69,19 +72,25 @@ def inspect(repo: Path, *, push=False, github_account=None) -> list[dict]:
         """Append one diagnostic with a suggested command for any issue."""
         checks.append({"name": name, "status": status, "detail": detail, "fix": fix})
 
-    def git(*args):
+    def git(*args, missing_ok=False):
         """Run a read-only Git query in the selected checkout."""
-        return _probe(repo, "git", *args)
+        return _probe(repo, "git", *args, missing_ok=missing_ok)
 
     inside, reason = git("rev-parse", "--is-inside-work-tree")
     if inside != "true":
         add("repository", "error", reason or "Expected a Git worktree", "git status")
         return checks
     add("repository", "ok", "Git worktree detected")
-    missing = [
-        key for key in ("user.name", "user.email") if not git("config", "--get", key)[0]
-    ]
-    if missing:
+    missing = []
+    for key in ("user.name", "user.email"):
+        value, reason = git("config", "--get", key, missing_ok=True)
+        if reason:
+            break
+        if not value:
+            missing.append(key)
+    if reason:
+        add("identity", "warning", reason, f"git config --get {key}")
+    elif missing:
         add(
             "identity",
             "warning",
@@ -91,9 +100,11 @@ def inspect(repo: Path, *, push=False, github_account=None) -> list[dict]:
     else:
         add("identity", "ok", "Git name and email configured")
 
-    branch, _ = git("symbolic-ref", "--quiet", "--short", "HEAD")
+    branch, reason = git("symbolic-ref", "--quiet", "--short", "HEAD", missing_ok=True)
     if branch:
         add("branch", "ok", branch)
+    elif reason:
+        add("branch", "warning", reason, "git branch --show-current")
     else:
         add(
             "branch",
@@ -101,11 +112,18 @@ def inspect(repo: Path, *, push=False, github_account=None) -> list[dict]:
             "Select a branch with --branch when launching from detached HEAD",
             "git branch --list",
         )
-    commit, reason = git("rev-parse", "--verify", "HEAD^{commit}")
+    commit, reason = git(
+        "rev-parse", "--verify", "--quiet", "HEAD^{commit}", missing_ok=True
+    )
     if commit:
         add("commit", "ok", commit)
     else:
-        add("commit", "error", f"No readable HEAD commit ({reason})", "git commit")
+        add(
+            "commit",
+            "error",
+            reason or "No readable HEAD commit",
+            "git status" if reason else "git commit",
+        )
     shallow, reason = git("rev-parse", "--is-shallow-repository")
     if shallow == "true":
         add(
@@ -142,7 +160,9 @@ def inspect(repo: Path, *, push=False, github_account=None) -> list[dict]:
             add("remote", "warning", reason, "git remote")
         else:
             add("remote", "ok", "Local Git bundle. No origin configured.")
-        if push:
+        if push and remotes is None:
+            add("push", "error", reason, "allocate doctor git --push")
+        elif push:
             add(
                 "push",
                 "error",
@@ -180,14 +200,18 @@ def inspect(repo: Path, *, push=False, github_account=None) -> list[dict]:
             "warning",
             reason
             or "Use an SSH or HTTPS origin without embedded credentials. Local bundles remain available.",
-            "git remote set-url origin REPOSITORY_URL",
+            "allocate doctor git"
+            if reason
+            else "git remote set-url origin REPOSITORY_URL",
         )
 
     target = None
     if push:
-        urls, _ = git("remote", "get-url", "--push", "--all", "--", "origin")
+        urls, reason = git("remote", "get-url", "--push", "--all", "--", "origin")
         target = _github_slug(urls)
-        if not target:
+        if reason:
+            add("push", "error", reason, "allocate doctor git --push")
+        elif not target:
             add(
                 "push",
                 "error",
@@ -200,7 +224,7 @@ def inspect(repo: Path, *, push=False, github_account=None) -> list[dict]:
     login, reason = _probe(
         repo, "gh", "api", "--hostname", "github.com", "user", "--jq", ".login"
     )
-    auth_fix = "gh auth login --hostname github.com"
+    auth_fix = "gh auth status --hostname github.com"
     verified = bool(login) and (
         not github_account or login.casefold() == github_account.casefold()
     )
@@ -220,7 +244,12 @@ def inspect(repo: Path, *, push=False, github_account=None) -> list[dict]:
         add("github", "ok", "GitHub authentication verified")
     if push and target:
         if not verified:
-            add("push", "error", "GitHub account verification required", auth_fix)
+            add(
+                "push",
+                "error",
+                reason or "GitHub account verification required",
+                auth_fix,
+            )
         else:
             endpoint = f"repos/{target}"
             allowed, reason = _probe(

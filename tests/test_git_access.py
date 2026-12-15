@@ -86,6 +86,8 @@ class GitAccessTests(unittest.TestCase):
         rows = self.report()
         for name in ("identity", "branch", "worktree"):
             self.assertEqual(rows[name]["status"], "warning")
+        self.assertIn("Missing Git settings", rows["identity"]["detail"])
+        self.assertIn("detached HEAD", rows["branch"]["detail"])
         self.assertIn("only committed", rows["worktree"]["detail"])
         self.assertEqual(rows["remote"]["status"], "ok")
         self.assertIn("bundle", rows["remote"]["detail"])
@@ -97,7 +99,9 @@ class GitAccessTests(unittest.TestCase):
     def test_missing_checkout_or_commit(self):
         """Reject unreadable revisions and stop early outside a worktree."""
         self.answers["--verify"] = None
-        self.assertEqual(self.report()["commit"]["status"], "error")
+        row = self.report()["commit"]
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["fix"], "git commit")
         self.answers["rev-parse"] = FileNotFoundError()
         self.assertEqual(list(self.report()), ["repository"])
 
@@ -120,6 +124,58 @@ class GitAccessTests(unittest.TestCase):
         self.assertEqual(rows["github"]["status"], "warning")
         self.assertFalse(any(r["status"] == "error" for r in rows.values()))
         self.assertEqual(self.report(push=True)["push"]["status"], "error")
+
+    def test_unknown_account(self):
+        """An inconclusive GitHub probe cannot justify switching or signing in."""
+        for failure in (
+            subprocess.TimeoutExpired("gh", 10, stderr="private stderr"),
+            None,
+        ):
+            with self.subTest(failure=failure):
+                self.answers[".login"] = failure
+                rows = self.report(push=True, github_account="build-bot")
+                self.assertEqual(rows["github"]["status"], "warning")
+                self.assertEqual(rows["push"]["status"], "error")
+                for name in ("github", "push"):
+                    self.assertEqual(
+                        rows[name]["fix"], "gh auth status --hostname github.com"
+                    )
+                    if failure:
+                        self.assertIn("timed out", rows[name]["detail"])
+                self.assertFalse(
+                    any(".permissions.push" in cmd for cmd in self.commands())
+                )
+
+    def test_git_timeout(self):
+        """Slow probes give read-only retry guidance and preserve local settings."""
+        for probe, checks in (
+            ("rev-parse", ["repository"]),
+            ("config", ["identity"]),
+            ("symbolic-ref", ["branch"]),
+            ("--verify", ["commit"]),
+            ("remote", ["remote", "push"]),
+            ("get-url", ["remote", "push"]),
+            ("--push", ["push"]),
+        ):
+            with (
+                self.subTest(probe=probe),
+                patch.dict(self.answers, {probe: subprocess.TimeoutExpired("git", 10)}),
+            ):
+                rows = self.report(push=True)
+                for name in checks:
+                    self.assertIn("timed out", rows[name]["detail"])
+                    self.assertNotRegex(
+                        rows[name]["fix"], r"--edit|set-url|remote add|git commit"
+                    )
+
+    def test_push_timeout(self):
+        """A slow permission check leaves the verified account intact."""
+        self.answers[".permissions.push"] = subprocess.TimeoutExpired("gh", 10)
+        rows = self.report(push=True)
+        self.assertEqual(rows["github"]["status"], "ok")
+        self.assertEqual(rows["push"]["status"], "error")
+        self.assertIn("timed out", rows["push"]["detail"])
+        self.assertIn("gh api", rows["push"]["fix"])
 
     def test_push(self):
         """Verify the actual push destination via a read-only repository API request."""

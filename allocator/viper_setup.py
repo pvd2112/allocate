@@ -12,7 +12,6 @@ from . import project
 from .environment import viper_settings
 
 _ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError)
-_REQUIRED = ("storage.buckets.get", "storage.objects.get", "storage.objects.create")
 
 
 def _finding(name, status, detail, fix=""):
@@ -78,9 +77,11 @@ def _access(cloud, url):
     try:
         worker = cloud.service_account
         if worker and cloud.account == worker:
-            query = urlencode({"permissions": _REQUIRED}, doseq=True)
+            query = urlencode({"permissions": project.RECOVERY_PERMISSIONS}, doseq=True)
             granted = cloud.call(f"{url}/iam/testPermissions?{query}")
-            missing = sorted(set(_REQUIRED) - set(granted.get("permissions", [])))
+            missing = sorted(
+                set(project.RECOVERY_PERMISSIONS) - set(granted.get("permissions", []))
+            )
             if missing:
                 return _finding(
                     "VIPER worker",
@@ -91,7 +92,7 @@ def _access(cloud, url):
             return _finding(
                 "VIPER worker",
                 "ok",
-                "IAM confirms bucket metadata access and object read and create permissions.",
+                "IAM confirms bucket metadata access and permission to read, list and create objects.",
             )
         if worker:
             policy = cloud.call(url + "/iam?optionsRequestedPolicyVersion=3")
@@ -199,10 +200,7 @@ def _run(repo, cloud, *, opt_in, apply):
                     )
                 )
                 return findings
-            owner = cloud.call(
-                f"https://cloudresourcemanager.googleapis.com/v1/projects/{cloud.project}"
-            )["projectNumber"]
-            project.verify_bucket(name, info, owner)
+            project.verify_bucket(name, info, project.project_number(cloud))
         findings.append(
             _finding(
                 stage,
@@ -221,6 +219,13 @@ def _run(repo, cloud, *, opt_in, apply):
         findings.append(_access(cloud, url))
         if not new or apply:
             findings.append(_recovery(committed, source))
+    except project.ProjectIdentityError as exc:
+        fix = (
+            "Check the attached service account and VM project. Run allocate doctor viper."
+            if cloud.account == cloud.service_account
+            else f"Check project access with gcloud projects describe {cloud.project}."
+        )
+        findings.append(_finding("VIPER project", "error", str(exc), fix))
     except _ERRORS as exc:
         findings.append(_finding(stage, "error", " ".join(str(exc).split())[:500], fix))
     return findings

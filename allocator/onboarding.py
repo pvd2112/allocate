@@ -174,6 +174,8 @@ def _emit(rows, as_json):
 
 def configuration_error(error, as_json):
     """Use the same output format for configuration and provider failures."""
+    if isinstance(error, config.ContextError):
+        return _emit([_finding("Google Cloud", str(error), "error", error.fix)], as_json)
     return _emit(
         [
             _finding(
@@ -229,14 +231,7 @@ def run(args, settings, repo):
     try:
         settings = _identity(args, settings, repo, interactive)
         if not settings.account and not shutil.which("gcloud"):
-            rows.append(
-                _finding(
-                    "Google Cloud CLI",
-                    "Install gcloud.",
-                    "error",
-                    "https://cloud.google.com/sdk/docs/install",
-                )
-            )
+            raise FileNotFoundError("gcloud")
         if not settings.account:
             rows.append(
                 _finding(
@@ -266,6 +261,19 @@ def run(args, settings, repo):
                 "Install gcloud.",
                 "error",
                 "https://cloud.google.com/sdk/docs/install",
+            )
+        )
+        return _emit(rows, args.json)
+    except config.ContextError as exc:
+        rows.append(_finding("Google Cloud", str(exc), "error", exc.fix))
+        return _emit(rows, args.json)
+    except subprocess.TimeoutExpired as exc:
+        rows.append(
+            _finding(
+                "Google Cloud",
+                f"gcloud timed out after {exc.timeout}s.",
+                "error",
+                "Run gcloud auth list, then retry.",
             )
         )
         return _emit(rows, args.json)

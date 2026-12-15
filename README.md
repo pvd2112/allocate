@@ -87,7 +87,9 @@ Explicit arguments take precedence over repository settings, then user settings,
 
 ## Saving and retiring a worker
 
-Use `allocate init --viper --plan` to preview private storage setup. Run `allocate init --viper` to create missing storage and configuration. Existing `viper.toml` settings remain authoritative. Review and commit the file before launching. Ensure the worker can read the bucket and publish objects. Check access with `allocate doctor viper` from the worker.
+Use `allocate init --viper --plan` to preview private storage setup. Run `allocate init --viper` to create missing storage and configuration. Existing `viper.toml` settings remain authoritative. Review and commit the file before launching. Run `allocate doctor viper` on the worker to check its effective permissions.
+
+Scope worker access to the recovery bucket. The worker needs `storage.buckets.get` to verify the bucket, `storage.objects.list` and `storage.objects.create` for the gcloud upload, and `storage.objects.get` for verification and retrieval. Allocate checks the attached service account and project against VM metadata.
 
 ```sh
 allocate status

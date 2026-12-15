@@ -502,8 +502,8 @@ def dispatch(cli, args):
             discover=getattr(args, "section", None) != "git",
         )
     except (ValueError, TypeError, OSError) as error:
-        if args.kind in ("init", "doctor"):
-            return onboarding.configuration_error(error, args.json)
+        if args.kind in ("init", "doctor") or isinstance(error, config.ContextError):
+            return onboarding.configuration_error(error, getattr(args, "json", False))
         raise ValueError(str(error)) from error
     if args.kind in ("init", "doctor"):
         return onboarding.run(args, settings, repo)
