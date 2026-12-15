@@ -1,3 +1,110 @@
 # Allocate
 
-Disposable Google Cloud workers for Git projects, with VIPER artifact storage.
+Start a private CPU or GPU worker on Google Cloud from a Git checkout. Allocate sends the selected commit over SSH, sets up the Python environment and prints a connection command. A time limit bounds each lease.
+
+This is a source preview. Use a dedicated development project. Shared-project ownership controls and a restore command are scheduled separately in the [release contract](docs/contract.md).
+
+## Quick start
+
+Use Python 3.11 or newer, Git, OpenSSH and the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install). From this checkout, add the executable to your shell for the current session.
+
+```sh
+export PATH="$PWD/bin:$PATH"
+allocate help
+```
+
+Change to your project’s Git checkout. Allocate reads your active gcloud account and project. If you already use gcloud with a prepared project, skip straight to the checks.
+
+```sh
+allocate init --plan
+allocate init
+allocate doctor
+allocate cpu --spot --duration 8h --plan
+```
+
+A plan creates no resources. Drop the plan flag to start billable compute. Check the receipt for the selected zone, boot image, revision and SSH command.
+
+```sh
+allocate cpu --spot --duration 8h
+ssh cpu
+```
+
+For a GPU, choose a time limit or supply one in your project configuration. The current GPU shape uses one L4.
+
+```sh
+allocate gpu --spot --duration 4h
+ssh gpu
+```
+
+The SSH shortcut lives on the computer that ran Allocate. To connect from another computer, run `allocate ssh cpu` or `allocate ssh gpu` there. For multiple matching workers, supply the full name shown by `allocate status`.
+
+## What gets copied
+
+- Allocate bundles one committed branch. Local edits and untracked files stay on the launching machine. Use `--branch NAME` to choose another committed branch. A shallow clone needs `git fetch --unshallow`.
+- A local repository can have no remote. For a private repository, clone it where you already have access. The bundle includes the branch history. The worker receives the Git author identity and a credential-free origin when available. Credentials stay off the worker. Set up a separate, appropriately scoped credential if you need remote writes there.
+- `allocate doctor git --push` checks GitHub push permission for the configured account via the GitHub CLI. It sends no commits. GitHub authentication is optional for a local bundle.
+- A committed `pyproject.toml` and `uv.lock` enable locked installation. An exact CPU cache match tries offline installation first. A compatible image synchronizes changed dependencies directly. Automatic selection falls back to Ubuntu if there is no suitable CPU image. The plan explains the choice. Use `allocate image inspect .` for details.
+- `allocate cpu --bare` skips repository inference. To work from elsewhere, specify a checkout path, such as `allocate cpu ~/projects/model --plan`.
+
+## Onboarding and permissions
+
+Use `allocate init --gcp-project PROJECT_ID` to select a project explicitly. If the selection differs from gcloud and both configuration files are absent, init can save the selection in your user configuration. It leaves existing files alone. For unattended use, supply an authenticated identity and run `allocate init --non-interactive --json`. Use `allocate doctor gcp`, `git`, `network`, `image` or `viper` for individual checks. A warning identifies something the current identity could not verify.
+
+An administrator can preview shared setup with `allocate init --admin --plan` and apply it with `allocate init --admin`. Review the selected project first. Billing must already be linked. Allow time for API activation and rerun setup after propagation. Organization policies, initial access to the project and permissions to launch or attach service accounts remain administrator responsibilities.
+
+The normal launch path uses the default network and its regional subnets, private addresses and SSH through IAP. Administrator setup prepares the worker service account, tagged TCP 22 ingress from IAP and a port-restricted tunnel grant for the worker. The existing ephemeral NAT mechanism uses a separate cleanup identity and a Google Cloud Workflow. Allocate reuses managed infrastructure. A gateway can serve multiple workers until the last dependent private VM is gone. With `nat = "existing"`, Allocate requires a covering gateway and leaves its lifecycle to its owner.
+
+## Optional configuration
+
+Use `~/.config/allocate/config.toml` for personal defaults. The following sample selects a region and the default network policy.
+
+```toml
+[gcp]
+regions = ["us-east4"]
+
+[network]
+nat = "ephemeral"
+```
+
+In a repository, an optional `allocate.toml` can choose worker settings.
+
+```toml
+[cpu]
+machine = "e2-standard-8"
+duration = "8h"
+spot = true
+
+[gpu]
+accelerator = "L4"
+duration = "4h"
+spot = true
+
+[environment]
+image = "auto"
+```
+
+Explicit arguments take precedence over repository settings, then user settings, the active gcloud context and built-in defaults. The worker keeps its attached identity. Keep personal account names in user configuration or your existing CLI profiles.
+
+## Saving and retiring a worker
+
+Use `allocate init --viper --plan` to preview private storage setup. Run `allocate init --viper` to create missing storage and configuration. Existing `viper.toml` settings remain authoritative. Review and commit the file before launching. Ensure the worker can read the bucket and publish objects. Check access with `allocate doctor viper` from the worker.
+
+```sh
+allocate status
+allocate cost
+allocate save cpu --dry-run
+allocate save cpu
+allocate release cpu
+```
+
+Recovery uses the VIPER destination recorded in the launch commit. Save preserves tracked changes and VIPER pointers. Commit or separately copy untracked files and push work you need before teardown. Without a cloud destination, save can skip an unchanged checkout and will block release of unsaved changes. Use `--no-save` only after preserving your work elsewhere. A Spot interruption can arrive before a save completes.
+
+## Verification
+
+```sh
+python3 -B -m unittest discover -s tests
+ruff check allocator tests ssh_config.py
+pyrefly check allocator
+```
+
+The tests use disposable Git checkouts and simulated provider responses. See the [onboarding checklist](docs/onboarding.md) for the behaviors under review and the boundaries of those checks.

@@ -1,0 +1,36 @@
+# Allocate release contract
+
+## Scope and status
+
+A researcher can request a private Google Cloud worker from an existing Git checkout, run a locked Python environment and keep work across disposable machines using Git and VIPER. The same commands and defaults apply to every project. User-specific launchers, desktop applications, control services and private credentials are outside this product.
+
+The current candidate covers phases 1 through 4. The [execution checklist](onboarding.md) links each requirement to its positive and negative tests. The remaining phases define release conditions. A passing source review alone does not authorize a package release.
+
+## Guarantees
+
+| ID | Required behavior | Implementation |
+| --- | --- | --- |
+| AL-REQ-01 | One command surface for CPU and GPU, with shared planning, receipts, SSH, images, leases and networking. No dependency on any particular checkout or developer account. | [CLI](../bin/allocate), [worker](../allocator/worker.py), [receipt](../allocator/receipt.py) |
+| AL-REQ-02 | Use one resolved project and principal per command. CLI options override repository values, user preferences and the active gcloud context. Defaults fill remaining fields. Reject missing or conflicting identities before provisioning. | [Settings](../allocator/config.py), [Cloud](../allocator/cloud.py) |
+| AL-REQ-03 | Infer checkout and account on first use. Repeating initialization must preserve existing settings. Doctor and plans leave cloud resources unchanged. Administrator setup uses the existing network lifecycle. Existing-only mode refuses a missing gateway. | [Onboarding](../allocator/onboarding.py), [Cloud checks](../allocator/gcp_setup.py), [IAP](../allocator/iap.py), [NAT](../allocator/network.py) |
+| AL-REQ-04 | Pin the selected Git branch to its commit. Preserve local edits on the sender. Use the committed manifests for cache selection and the committed VIPER destination for recovery. | [Git](../allocator/git_access.py), [images](../allocator/project.py), [VIPER](../allocator/viper_setup.py), [recovery](../allocator/preempt.py) |
+
+## Behavior to preserve
+
+An explicit project or a checkout inferred from the current directory selects the same workflow. A bare launch opts out. Neither launch path depends on a project-specific file. Google identity belongs to gcloud, Git identity belongs to Git, dependency versions belong to the committed Python project and lockfile, and artifact storage belongs to VIPER. Allocate settings only specify the choices the user wants to override.
+
+CPU and GPU use the same source transport. Locked environments distinguish an exact cache hit from a compatible image and an incompatible image. Only an exact hit attempts an offline synchronization. A requested incompatible image must fail clearly. Automatic selection may use the base image and must explain why.
+
+Ordinary launches consume preconfigured infrastructure. They must never grant IAM roles, link billing or modify a shared firewall. Private egress uses the existing ephemeral cleanup workflow unless the operator requires an existing gateway. Deleting a worker must preserve any gateway still needed by another worker. Existing-only mode never assumes ownership.
+
+A receipt identifies the worker, time limit, placement, image decision, network policy and connection method. Project receipts also identify the revision and available environment details. Routine setup logs stay out of the receipt. Failures retain enough detail to diagnose the failed step.
+
+## Review and release
+
+Every active requirement has one review block and a named success and rejection case. Bind all four to the same source tree. Retain the baseline, patch digest, exact test commands, results and reviewed Git revision. A failed test, an absent observer or a change in reviewed files invalidates the affected evidence. Record human review separately from machine checks. A change in the contract requires a new review of its affected requirements.
+
+**Phase 5 covers ownership, persistence and restore.** Scope selection and deletion to the authenticated owner within a project. Verify resource identity before destructive actions. Define what happens to untracked files. Provide recovery discovery and restore on fresh compute. Verify tracked changes, launch revision, environment metadata and VIPER pointers through manual saves, release and Spot preemption.
+
+**Phase 6 covers distribution and the CLI.** Verify a package name, license and version policy. Include all required scripts, recipes and workflow definitions. Install from a built artifact on Linux and macOS without the source checkout. Verify action-specific help, examples, machine-readable results, preview semantics and exit codes across the command surface.
+
+**Phase 7 covers independent acceptance.** Exercise fresh and administrator-prepared projects under an independent identity. Include public and private Git repositories, new and existing VIPER destinations, CPU and GPU launches, nested launches, image creation and deletion, a real interruption and reconstruction. Test two users sharing a project. Confirm disk and NAT cleanup and verify artifact bytes after retrieval. Record the exact package and environment used. Publish a versioned package only after these conditions and release approval.
