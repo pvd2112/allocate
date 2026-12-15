@@ -21,6 +21,8 @@ EXAMPLES = {
         ("cost --duration 2h", "Check costs over the last two hours"),
         ("save gpu --dry-run", "Preview what a save would include"),
         ("release gpu", "Save, then delete the VM and boot disk"),
+        ("restore --list", "Find saves for this branch"),
+        ("cpu --restore", "Resume saved work on a new CPU"),
         ("nat inspect us-east4", "Check gateway cleanup in us-east4"),
     ],
     "init": [
@@ -46,6 +48,11 @@ EXAMPLES = {
     ],
     "cpu": [
         ("cpu", "Use the current Git checkout or start bare outside Git"),
+        ("cpu --restore", "Resume the latest compatible save on a new CPU"),
+        (
+            "cpu . --restore SAVE_ID --plan",
+            "Preview a specific save from allocate restore --list",
+        ),
         ("cpu --plan", "Preview placement and the CPU image choice"),
         (
             "cpu --machine e2-standard-8 --spot --duration 8h",
@@ -69,6 +76,7 @@ EXAMPLES = {
     "gpu": [
         ("gpu --duration 4h --plan", "Preview GPU placement without launching"),
         ("gpu --spot --duration 4h", "Launch a Spot L4 from this checkout"),
+        ("gpu --restore --duration 4h", "Resume saved work on a new GPU"),
         (
             "gpu --project . --branch main --spot --duration 2h",
             "Use the committed main branch on Spot",
@@ -129,6 +137,18 @@ EXAMPLES = {
         ("save gpu --dry-run", "Preview a GPU save without uploading"),
         ("save gpu", "Save the GPU project and keep it running"),
         ("save cpu gpu", "Save both worker types"),
+    ],
+    "restore": [
+        ("restore --list", "Find save IDs for this branch"),
+        ("restore --plan", "Check the latest compatible save"),
+        ("restore", "Resume work in this checkout"),
+        ("restore SAVE_ID", "Choose a save from allocate restore --list"),
+        (
+            "restore --list --gcp-project research-lab --json",
+            "Read another project's saves as JSON",
+        ),
+        ("cpu --restore", "Resume on a new CPU and leave this checkout alone"),
+        ("gpu --restore SAVE_ID --duration 4h", "Use a specific save on a new GPU"),
     ],
     "stop": [
         ("stop gpu", "Pause the GPU and retain its disks"),

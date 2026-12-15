@@ -10,18 +10,18 @@ import re
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from allocator import progress
+from allocator import progress, recovery, restore
 from allocator.cloud import Cloud
 from allocator.environment import viper_bucket
 from allocator.metadata import read as metadata
 from allocator.metadata import worker_project_number
+from allocator.ownership import owner_id
 from allocator.project import RECOVERY_PERMISSIONS, STORAGE, verify_bucket
 
 
@@ -43,71 +43,28 @@ def wait():
             time.sleep(2)
 
 
-def snapshot(repo, revision, directory):
-    """Create a patch against the launch commit without writing the index."""
-    head = subprocess.check_output(
-        ["git", "--no-replace-objects", "rev-parse", "HEAD"], cwd=repo, text=True
-    ).strip()
-    patch = directory / "tracked.patch"
-    with patch.open("wb") as output:
-        subprocess.run(
-            [
-                "git",
-                "--no-replace-objects",
-                "diff",
-                "--binary",
-                "--no-ext-diff",
-                "--no-textconv",
-                revision,
-                "--",
-            ],
-            cwd=repo,
-            stdout=output,
-            check=True,
-            timeout=20,
-        )
-    if patch.stat().st_size > 64 * 1024**2:
-        raise ValueError("Recovery patch exceeds 64 MiB")
-    (directory / "revision.json").write_text(
-        json.dumps({"base": revision, "head": head})
-    )
-    archive = directory / "recovery.tar.gz"
-    with tarfile.open(archive, "w:gz", compresslevel=1) as out:
-        out.add(directory / "revision.json", arcname="revision.json")
-        out.add(patch, arcname=patch.name)
-        # Include new VIPER hashes, never arbitrary untracked files or raw artifacts.
-        for path in (repo / ".viper/pointers/versions").glob("*.sha256"):
-            if (
-                re.fullmatch(r"[0-9a-f]{64}\.sha256", path.name)
-                and path.resolve() == path
-                and path.is_file()
-                and path.stat().st_size <= 66
-                and re.fullmatch(rb"[0-9a-f]{64}\n?", path.read_bytes())
-            ):
-                out.add(path, arcname=str(path.relative_to(repo)), recursive=False)
-    return archive
-
-
-def backup(repo, revision, bucket, *, dry_run=False):
+def backup(repo, revision, bucket, *, dry_run=False, captured=None):
     """Verify the attached identity and bucket before creating an immutable archive."""
     cloud = Cloud()
     progress.stage("Checking the recovery bucket")
-    owner = worker_project_number(cloud)
-    verify_bucket(bucket, cloud.call(STORAGE + "/" + bucket), owner)
-    vm, _ = metadata("instance/name")
-    key = f"allocate/recovery/{vm}/{time.time_ns()}.tar.gz"
-    target = f"gs://{bucket}/{key}"
+    project_number = worker_project_number(cloud)
+    verify_bucket(bucket, cloud.call(STORAGE + "/" + bucket), project_number)
+    owner = owner_id(cloud)
+    repository, _ = metadata("instance/attributes/allocate-repository")
     with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
         directory = Path(tmp)
         progress.stage("Collecting Git changes and VIPER pointers")
-        archive = snapshot(repo, revision, directory)
-        with (directory / "tracked.patch").open("rb") as patch:
-            changes = sum(line.startswith(b"diff --git ") for line in patch)
-        with tarfile.open(archive) as tar:
-            pointers = sum(item.name.startswith(".viper/pointers/") for item in tar)
-        counts = f"{changes} tracked change{'s' if changes != 1 else ''} · {pointers} VIPER pointers"
+        archive = recovery.snapshot(repo, revision, directory, captured=captured)
+        info = json.loads((directory / "revision.json").read_text())
+        if info["branch"] != (ROOT / "launch-branch").read_text().strip():
+            raise ValueError("Switch back to the launch branch before saving.")
+        counts = restore.counts(info)
         if dry_run:
-            return f"preview · {counts} · gs://{bucket}/allocate/recovery/{vm}/"
+            restore.prefix(owner, repository, revision)
+            return f"preview · {counts} · gs://{bucket}"
+        vm, _ = metadata("instance/name")
+        key = restore.object_key(owner, repository, revision, vm, archive)
+        target = f"gs://{bucket}/{key}"
         progress.stage("Uploading the recovery archive")
         result = subprocess.run(
             [
@@ -148,15 +105,27 @@ def backup(repo, revision, bucket, *, dry_run=False):
             ).decode()
         ):
             raise RuntimeError(f"Could not verify {target}")
-    return f"saved · {counts} · {target}"
+    return f"saved · {restore.recovery_id(key)} · {counts} · gs://{bucket}"
 
 
 def recovery_inputs(repo):
-    """New uploads or pointers during a save invalidate its snapshot."""
-    return (
-        set((repo / ".viper/publications").glob("*/operation.json")),
-        set((repo / ".viper/pointers/versions").glob("*.sha256")),
-    )
+    """Guard against changes while saving, including edits to an existing file."""
+    if recovery.has_other_work(repo):
+        raise ValueError(
+            "Save covers the launch branch only. Preserve any stashes and merge "
+            "or export work on other branches before release."
+        )
+    pointers = recovery.pointers(repo)
+    operations = {
+        str(path.relative_to(repo))
+        for path in (repo / ".viper/publications").glob("*/operation.json")
+    }
+    if recovery.untracked(repo) - pointers.keys() - operations:
+        raise ValueError(
+            "Untracked files would be lost. Run git status on the worker, then "
+            "stage files to keep with git add or ignore files you can discard."
+        )
+    return (recovery.state(repo), pointers), operations
 
 
 def retry_failed(dry_run):
@@ -212,19 +181,25 @@ def publications(repo, *, dry_run=False):
     return result.stdout.strip()
 
 
-def save_project(project, *, dry_run=False):
+def save_project(project, *, dry_run=False, spot=False):
     """The same project snapshot for manual save, release and preemption."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", project):
         raise ValueError("Invalid launch project")
     repo = Path.home() / "projects" / project
     base = ROOT / "launch-revision"
-    if not base.is_file() or not (repo / ".git").is_dir() or repo.resolve() != repo:
+    if (
+        not base.is_file()
+        or not (repo / ".git").is_dir()
+        or (repo / ".git").is_symlink()
+        or repo.resolve() != repo
+    ):
         raise RuntimeError("Missing or invalid project checkout or launch revision")
     rev = base.read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", rev):
         raise ValueError("Invalid launch revision")
     name = viper_bucket(repo, rev)
     if not name:
+        recovery.check_index(repo)
         head = subprocess.check_output(
             ["git", "--no-replace-objects", "rev-parse", "HEAD"], cwd=repo, text=True
         ).strip()
@@ -240,24 +215,36 @@ def save_project(project, *, dry_run=False):
             ],
             cwd=repo,
         )
-        if head == rev and not changes and not (repo / ".viper").exists():
+        if (
+            head == rev
+            and not changes
+            and not (repo / ".viper").exists()
+            and not recovery.has_other_work(repo)
+        ):
             return "skipped · clean checkout"
         raise ValueError(
             "The launch commit has no VIPER GCS destination. Copy your work before "
             "running allocate release with --no-save."
         )
-    before = recovery_inputs(repo) if not dry_run else None
+    # A user can resolve untracked files and retry. A preemption notice
+    # gives us one chance to upload the recoverable files before shutdown.
+    before = None if spot else recovery_inputs(repo)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         uploads = pool.submit(publications, repo, dry_run=dry_run)
-        saved = backup(repo, rev, name, dry_run=dry_run)
+        saved = backup(
+            repo, rev, name, dry_run=dry_run, captured=before[0] if before else None
+        )
         try:
             progress.stage("Checking VIPER publications")
             result = uploads.result()
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            if spot:
+                print(f"VIPER publication check failed. {error}", file=sys.stderr)
+                return saved
             raise RuntimeError(f"{saved} · {error}") from error
-    if not dry_run and recovery_inputs(repo) != before:
+    if not dry_run and not spot and recovery_inputs(repo) != before:
         raise RuntimeError(
-            "VIPER publications changed during save. Pause new uploads and retry."
+            "Project changed during save. Pause edits and uploads, then retry."
         )
     return f"{saved} · {result}" if result else saved
 
@@ -296,7 +283,7 @@ def rescue(project):
                 )
             )
         if project:
-            work.append(pool.submit(save_project, project))
+            work.append(pool.submit(save_project, project, spot=True))
         for task in concurrent.futures.as_completed(work):
             if error := task.exception():
                 print("Preemption cleanup failed:", error, file=sys.stderr)

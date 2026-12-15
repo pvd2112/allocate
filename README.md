@@ -2,7 +2,7 @@
 
 Start a private CPU or GPU worker on Google Cloud from a Git checkout. Allocate sends the selected commit over SSH, sets up the Python environment and prints a connection command. A time limit bounds each lease.
 
-This is a source preview. Use a dedicated development project. Shared-project ownership controls and a restore command are scheduled separately in the [release contract](docs/contract.md).
+This is a source preview. Start with a private development project and a trusted storage bucket. See the [release contract](docs/contract.md) for the verification scope.
 
 ## Quick start
 
@@ -85,21 +85,29 @@ image = "auto"
 
 Explicit arguments take precedence over repository settings, then user settings, the active gcloud context and built-in defaults. The worker keeps its attached identity. Keep personal account names in user configuration or your existing CLI profiles.
 
-## Saving and retiring a worker
+## Pick up where you left off
 
 Use `allocate init --viper --plan` to preview private storage setup. Run `allocate init --viper` to create missing storage and configuration. Existing `viper.toml` settings remain authoritative. Review and commit the file before launching. Run `allocate doctor viper` on the worker to check its effective permissions.
 
-Scope worker access to the recovery bucket. The worker needs `storage.buckets.get` to verify the bucket, `storage.objects.list` and `storage.objects.create` for the gcloud upload, and `storage.objects.get` for verification and retrieval. Allocate checks the attached service account and project against VM metadata.
+From the same checkout on your laptop, release today's worker and resume on a fresh one tomorrow. Release saves first. To take an extra snapshot while you work, run `allocate save cpu` from the laptop or `allocate save` on the worker.
 
 ```sh
-allocate status
-allocate cost
-allocate save cpu --dry-run
-allocate save cpu
 allocate release cpu
+allocate cpu --restore --spot --duration 8h
+ssh cpu
 ```
 
-Recovery uses the VIPER destination recorded in the launch commit. Save preserves tracked changes and VIPER pointers. Commit or separately copy untracked files and push work you need before teardown. Without a cloud destination, save can skip an unchanged checkout and will block release of unsaved changes. Use `--no-save` only after preserving your work elsewhere. A Spot interruption can arrive before a save completes.
+`--restore` picks the newest save for your cloud account, project, repository, branch and launch commit. It also works on a GPU. To bring the changes back to a clean local checkout, run `allocate restore`. Preview the result or select a particular save with its ID.
+
+```sh
+allocate restore --list
+allocate restore --plan
+allocate restore
+```
+
+Recovery keeps unpublished commits on the launch branch, staged and unstaged edits, and VIPER pointers. **Stage new files you want to keep** with `git add`. Ordinary saves and release stop for untracked files. Git-ignored files stay on the worker and disappear with it. A Spot notice triggers a best-effort save of tracked work and valid pointers. Save important progress regularly.
+
+If a release stops, the worker can still incur charges. Resolve the reported problem and retry. Use `--no-save` only after preserving your work elsewhere. Read the [recovery checklist](docs/recovery.md) for limits, storage permissions and troubleshooting.
 
 ## Verification
 

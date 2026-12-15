@@ -62,6 +62,7 @@ class Acceptance(unittest.TestCase):
             "cost",
             "ssh",
             "save",
+            "restore",
             "stop",
             "start",
             "release",
@@ -84,6 +85,7 @@ class Acceptance(unittest.TestCase):
                 "image",
                 "branch",
                 "bare",
+                "restore",
                 "json",
                 "gcp_project",
                 "verbose",
@@ -278,6 +280,10 @@ class Acceptance(unittest.TestCase):
             marker.write_text("HEAD")
             with self.assertRaisesRegex(ValueError, "Invalid launch revision"):
                 preempt.save_project("demo", dry_run=True)
-            backup.assert_called_once_with(
-                self.repo, revision, "demo-artifacts", dry_run=True
+            backup.assert_called_once()
+            self.assertEqual(
+                backup.call_args.args, (self.repo, revision, "demo-artifacts")
             )
+            self.assertTrue(backup.call_args.kwargs["dry_run"])
+            state, _ = backup.call_args.kwargs["captured"]
+            self.assertEqual(state[:2], ("main", revision))

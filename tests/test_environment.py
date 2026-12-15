@@ -68,6 +68,20 @@ class EnvironmentTests(unittest.TestCase):
             self.assertIn("Environment ready · 1 package · Python", lines[1])
             self.assertEqual(lines[2], "Libraries · demo 1.2")
 
+            # A restore can change direct dependencies without changing the
+            # launch commit that identifies the original recovery bucket.
+            restored = site / "restored-2.0.dist-info"
+            restored.mkdir()
+            (restored / "METADATA").write_text(
+                "Metadata-Version: 2.1\nName: restored\nVersion: 2.0\n"
+            )
+            (repo / "pyproject.toml").write_text(
+                '[project]\ndependencies=["restored>=2"]'
+            )
+            lines = progress.run_setup([*cmd, "--python"], cwd=repo)
+            self.assertEqual(lines[0], bucket)
+            self.assertEqual(lines[2], "Libraries · restored 2.0")
+
     def test_unknown_or_invalid_destinations_are_omitted(self):
         from unittest.mock import patch
 

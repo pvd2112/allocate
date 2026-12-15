@@ -157,6 +157,7 @@ class AllocateHelpTests(unittest.TestCase):
         parse = runpy.run_path(str(CLI))["parse_cli"]
         for args in (
             ["init"],
+            ["restore"],
             ["cpu"],
             ["gpu", "--duration", "1h"],
             ["nat", "setup"],

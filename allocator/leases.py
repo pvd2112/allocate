@@ -3,6 +3,7 @@
 import datetime as dt
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -15,6 +16,7 @@ from ssh_config import PREFIX, role
 from . import capacity_advisor as advisor
 from . import network, progress
 from .cloud import error_message
+from .ownership import attribute, owner_id, owns
 
 STATE = Path.home() / ".local/state/allocate/leases"
 NOTICE_SECONDS = 120
@@ -44,22 +46,35 @@ def deadline(vm):
     )
 
 
-def path_for(name):
+def path_for(name, owner):
     """Return a lease path only for a generated Allocate worker name."""
     role(name)
-    return STATE / (name + ".json")
+    if not re.fullmatch("[0-9a-f]{32}", owner):
+        raise ValueError("Invalid lease owner")
+    return STATE / owner / (name + ".json")
 
 
 def save(record):
     """Atomically persist ownership, placement and runtime information."""
-    path = path_for(record["name"])
-    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = path_for(record["name"], record["owner"])
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n")
     os.replace(tmp, path)
 
 
-def insert_body(req, name, lease, zone, subnet, *, service_account, queue_seconds=0):
+def insert_body(
+    req,
+    name,
+    lease,
+    zone,
+    subnet,
+    *,
+    service_account,
+    owner,
+    repository_id=None,
+    queue_seconds=0,
+):
     """Build a bounded private VM with an auto-deleted boot disk."""
     scheduling = {
         "provisioningModel": req.model,
@@ -78,7 +93,9 @@ def insert_body(req, name, lease, zone, subnet, *, service_account, queue_second
         "labels": {
             "workload": PREFIX[req.kind],
             "allocate-lease": lease,
+            "allocate-owner": owner,
         },
+        "metadata": {"items": [{"key": "allocate-owner", "value": owner}]},
         "disks": [
             {
                 "boot": True,
@@ -100,6 +117,10 @@ def insert_body(req, name, lease, zone, subnet, *, service_account, queue_second
         ],
         "scheduling": scheduling,
     }
+    if repository_id:
+        body["metadata"]["items"].append(
+            {"key": "allocate-repository", "value": repository_id}
+        )
     # The parent holds the only local lease for a nested worker.
     parent = socket.gethostname().split(".")[0]
     try:
@@ -133,9 +154,9 @@ def insert_body(req, name, lease, zone, subnet, *, service_account, queue_second
                 "acceleratorCount": 1,
             }
         ]
-        body["metadata"] = {
-            "items": [{"key": "install-nvidia-driver", "value": "True"}]
-        }
+        body["metadata"]["items"].append(
+            {"key": "install-nvidia-driver", "value": "True"}
+        )
     if req.model == "FLEX_START":
         body["params"] = {"requestValidForDuration": {"seconds": str(queue_seconds)}}
         body["reservationAffinity"] = {"consumeReservationType": "NO_RESERVATION"}
@@ -150,24 +171,33 @@ def resources(cloud, scope, name):
     )
 
 
-def verify(record, vm, disk, *, project):
+def check_lease(record, name, *, project, owner):
+    """Reject foreign records before using their zone or contacting a worker."""
+    if (
+        record.get("name") != name
+        or record.get("project") != project
+        or record.get("owner") != owner
+    ):
+        raise RuntimeError("Wrong lease for this project and account")
+
+
+def verify(record, vm, disk, *, project, owner):
     """Require the expected project, worker label, lease and disk identities."""
     name = record["name"]
+    check_lease(record, name, project=project, owner=owner)
     labels = vm.get("labels") or {}
     if (
-        record.get("project") != project
+        not owns(vm, owner)
+        or attribute(vm, "allocate-repository") != record.get("repository_id")
         or labels.get("workload") != PREFIX[role(name)]
-        or not record.get("lease")
-        or (
-            record.get("status") != "requesting"
-            and not (record.get("id") and record.get("disk_id"))
-        )
+        or not re.fullmatch("[0-9a-f]{32}", record.get("lease", ""))
+        or not (record.get("id") and record.get("disk_id"))
         or not disk
         or vm["name"] != name
         or disk["name"] != name
         or labels.get("allocate-lease") != record["lease"]
-        or vm["id"] != record.get("id", vm["id"])
-        or disk["id"] != record.get("disk_id", disk["id"])
+        or vm.get("id") != record["id"]
+        or disk.get("id") != record["disk_id"]
         or len(vm["disks"]) != (2 if record.get("build_source") else 1)
         or not vm["disks"][0].get("boot")
         or not vm["disks"][0].get("autoDelete")
@@ -187,14 +217,16 @@ def verify(record, vm, disk, *, project):
 def release(cloud, name):
     """Delete a verified worker and confirm removal of its attached disks."""
     progress.stage("Checking VM and disk ownership")
-    path = path_for(name)
+    owner = owner_id(cloud)
+    path = path_for(name, owner)
+    if not path.is_file():
+        raise RuntimeError("No local lease for this project and account.")
     record = json.loads(path.read_text())
-    if record["name"] != name or record["project"] != cloud.project:
-        raise RuntimeError("Wrong lease")
+    check_lease(record, name, project=cloud.project, owner=owner)
     scope = "/zones/" + record["zone"]
     vm, disk = resources(cloud, scope, name)
     if vm:
-        verify(record, vm, disk, project=cloud.project)
+        verify(record, vm, disk, project=cloud.project, owner=owner)
         if record.get("build_source"):
             target = cloud.call(f"{scope}/disks/{name}-target")
             if record.get("target_id") != target["id"]:
@@ -242,6 +274,7 @@ def admit(cloud, req, report, *, check_cancel=None):
     name = f"{prefix}-{int(time.time())}-{secrets.randbits(48)}"
     record = {
         "project": cloud.project,
+        "owner": owner_id(cloud),
         "name": name,
         "lease": lease,
         "attempts": [],
@@ -252,7 +285,7 @@ def admit(cloud, req, report, *, check_cancel=None):
         "build_source": req.build_source,
         "nat": req.nat,
     }
-    for field in ("code_project", "branch", "revision"):
+    for field in ("code_project", "branch", "revision", "repository_id"):
         if field in report:
             record[field] = report[field]
     if req.model == "SPOT":
@@ -317,6 +350,8 @@ def admit(cloud, req, report, *, check_cancel=None):
             zone,
             gateway["subnet"],
             service_account=cloud.service_account,
+            owner=record["owner"],
+            repository_id=record.get("repository_id"),
             queue_seconds=queue_seconds,
         )
         progress.stage(f"Creating {req.kind.upper()} in {zone}")
@@ -346,10 +381,13 @@ def admit(cloud, req, report, *, check_cancel=None):
         vm, disk = resources(cloud, scope, name)
         if not vm:
             raise RuntimeError("VM disappeared during allocation")
-        verify(record, vm, disk, project=cloud.project)
+        if not disk:
+            raise RuntimeError("Boot disk disappeared during allocation")
+        record.update(id=vm["id"], disk_id=disk["id"])
+        verify(record, vm, disk, project=cloud.project, owner=record["owner"])
         if req.build_source:
             record["target_id"] = cloud.call(f"{scope}/disks/{name}-target")["id"]
-        record.update(id=vm["id"], disk_id=disk["id"], status="allocated")
+        record["status"] = "allocated"
         attempt["status"] = "allocated"
         save(record)
         try:

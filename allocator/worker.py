@@ -36,6 +36,7 @@ class Source:
     dirty: bool = False
     user_name: str = ""
     user_email: str = ""
+    recovery: Path | None = None
 
 
 def credential_free_remote(value):
@@ -266,14 +267,18 @@ def tools():
     )
 
 
-def package(directory):
-    """Archive the runtime and optional Git bundle, excluding host configuration."""
+def package(directory, source=None):
+    """Ship only the pinned bundle and recovery selected for this launch."""
     output = directory / "worker.tar"
     with tarfile.open(output, "w") as archive:
         for name in tools():
             archive.add(ROOT / name, arcname=name, recursive=False)
-        if (directory / "source.bundle").is_file():
-            archive.add(directory / "source.bundle", arcname="source.bundle")
+        if source:
+            archive.add(source.bundle, arcname="source.bundle", recursive=False)
+            if source.recovery is not None:
+                if source.recovery.is_symlink() or not source.recovery.is_file():
+                    raise ValueError("Expected a regular recovery archive")
+                archive.add(source.recovery, arcname="recovery.tar.gz", recursive=False)
     return output
 
 

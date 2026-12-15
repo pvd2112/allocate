@@ -83,10 +83,13 @@ class Cloud:
                     "Authorization": "Bearer " + self.token,
                 },
             )
-            # The public catalog URL has no project in its path. Attribute user
-            # requests to the compute project, as the worker service account does.
+            # User tokens otherwise draw from the CLI's shared quota even when
+            # the Resource Manager URL already names the selected project.
             billing = url.startswith("https://cloudbilling.googleapis.com/")
-            if billing and self.account != self.service_account:
+            project_read = method == "GET" and url == (
+                f"https://cloudresourcemanager.googleapis.com/v1/projects/{self.project}"
+            )
+            if (billing or project_read) and self.account != self.service_account:
                 request.add_header("X-Goog-User-Project", self.project)
             try:
                 with urllib.request.urlopen(

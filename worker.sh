@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 infra=$PWD
-trap 'rm -f -- "$infra/source.bundle"' EXIT
+trap 'rm -f -- "$infra/source.bundle" "$infra/recovery.tar.gz"' EXIT
 settings=$1 model=$2 seed=$3
 shift 3
 project=${1:-}
@@ -78,6 +78,11 @@ fi
 if [[ -n $origin ]]; then git remote set-url origin "$origin"; else git remote remove origin; fi
 if [[ -n $user_name ]]; then git config --local user.name "$user_name"; fi
 if [[ -n $user_email ]]; then git config --local user.email "$user_email"; fi
+if [[ -f $infra/recovery.tar.gz ]]; then
+    python3 -IB "$infra/allocator/recovery.py" "$infra/recovery.tar.gz" "$revision"
+fi
+# The Spot watcher can save the checkout once its original base is recorded.
+printf '%s\n' "$branch" > "$infra/launch-branch"
 printf '%s\n' "$revision" > "$infra/launch-revision"
 if [[ -f uv.lock && -f pyproject.toml ]]; then
     if ! command -v uv >/dev/null; then
