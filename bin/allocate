@@ -25,12 +25,13 @@ from allocator import (
     onboarding,
     progress,
     receipt,
+    restore,
     worker,
 )
 from allocator.capacity_advisor import Request, plan
 from allocator.cloud import Cloud
 from allocator.examples import AllocateParser
-from allocator.leases import IMAGES, STATE, admit, release
+from allocator.leases import IMAGES, admit, path_for, release
 
 
 def region_name(value):
@@ -80,13 +81,15 @@ def show_plan(report):
         print(
             f"{report['code_project']}  ·  {report['branch']}  {report.get('revision', '')[:12]}".rstrip()
         )
+    if saved := report.get("restore"):
+        print(f"Restore  {receipt.saved_work(saved)}")
     print(f"Image  {report['image'].rsplit('/', 1)[-1]}")
     if selection := report.get("image_selection"):
         receipt.show_selection(selection)
     if report.get("flex_wait_seconds"):
         print(f"Queue limit  {lifecycle.clock(report['flex_wait_seconds'])}")
     if report.get("dirty"):
-        print("Local changes excluded · worker receives the selected commit.")
+        print("Local changes excluded · using the selected commit as the base.")
     if report["ranked"]:
         print("\nRanked zones")
     else:
@@ -229,10 +232,18 @@ def parse_cli(argv):
             else "auto, cuda or a named Google CUDA image",
         )
         p.add_argument("--branch", help="Committed branch of the selected project")
-        p.add_argument(
+        source = p.add_mutually_exclusive_group()
+        source.add_argument(
             "--bare",
             action="store_true",
             help="Skip repository inference and launch without a checkout",
+        )
+        source.add_argument(
+            "--restore",
+            nargs="?",
+            const="latest",
+            metavar="ID",
+            help="Resume the latest compatible save or a specific ID on the worker",
         )
         p.add_argument(
             "--json",
@@ -373,6 +384,31 @@ def parse_cli(argv):
                 help="Look back from now, capped at VM creation. Use s, m, h or d (default: current session)",
             )
     p = command(
+        "restore",
+        help="Restore saved work in the current checkout",
+        description=(
+            "Restore commits, tracked edits and VIPER pointers in a clean checkout. "
+            "Use allocate cpu --restore or allocate gpu --restore --duration 4h to resume on a new worker."
+        ),
+    )
+    p.add_argument(
+        "selector",
+        nargs="?",
+        metavar="ID",
+        help="Save ID from --list (default: latest compatible save)",
+    )
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--list", action="store_true", help="List saves for the current branch"
+    )
+    mode.add_argument(
+        "--plan",
+        action="store_true",
+        help="Check the save without changing this checkout",
+    )
+    p.add_argument("--gcp-project", metavar="ID", help="Use this Google Cloud project")
+    p.add_argument("--json", action="store_true", help="Print JSON")
+    p = command(
         "ssh",
         help="Set up or repair an SSH alias",
         description="Update the SSH alias on this computer. For a local IDE, run this in a local terminal. Stale aliases are cleared when the VM is gone.",
@@ -407,7 +443,7 @@ def parse_cli(argv):
         ("Setup", ("init", "doctor")),
         ("Launch", ("cpu", "gpu", "spot")),
         ("Monitor", ("status", "time", "cost")),
-        ("Manage", ("ssh", "save", "stop", "start", "release")),
+        ("Manage", ("ssh", "save", "restore", "stop", "start", "release")),
         ("Infrastructure", ("image", "nat")),
     ]
     lines = []
@@ -493,6 +529,15 @@ def dispatch(cli, args):
     ):
         project = None
     repo = None if getattr(args, "bare", False) else onboarding.repository(project)
+    if args.kind == "restore":
+        if args.list and args.selector is not None:
+            cli.error("Use --list to find a save, then run allocate restore ID")
+        if repo is None:
+            cli.error("Run allocate restore inside a Git checkout")
+        if args.selector is None:
+            args.selector = "latest"
+    if launching and args.restore is not None and not (project or repo):
+        cli.error("--restore requires a Git checkout or an explicit --project")
     if args.kind == "doctor" and args.push and args.section not in (None, "git"):
         cli.error("Use allocate doctor git --push to check GitHub write access")
     try:
@@ -538,6 +583,8 @@ def dispatch(cli, args):
             return launch(args, cloud, Path(directory))
     if args.kind == "image":
         return images.run(cloud, args)
+    if args.kind == "restore":
+        return restore.run(cloud, repo, args)
     if args.kind == "save":
         return lifecycle.save(args.targets, dry_run=args.dry_run, cloud=cloud)
     if args.kind == "status":
@@ -600,10 +647,13 @@ def launch(args, cloud, directory):
             if args.project
             else None
         )
+        saved = None
+        if source and args.restore is not None:
+            source, saved = restore.prepare(cloud, source, directory, args.restore)
         image, revision, selection = worker.select_image(
             cloud, args.kind, args.image, source
         )
-        return source, image, revision, selection
+        return source, image, revision, selection, saved
 
     # Source and image checks are independent of machine and zone availability.
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -612,10 +662,12 @@ def launch(args, cloud, directory):
         progress.stage(
             "Checking project and image" if args.project else "Checking the VM image"
         )
-        source, image, revision, selection = ready.result()
+        source, image, revision, selection, saved = ready.result()
     req = replace(req, image=image)
     report["image"] = image or IMAGES[args.kind]
     details = {}
+    if saved:
+        details["restore"] = saved
     if source:
         details.update(
             code_project=source.name, branch=source.branch, revision=source.revision
@@ -624,7 +676,7 @@ def launch(args, cloud, directory):
             details["dirty"] = True
             if not args.plan:
                 print(
-                    "Local changes excluded · worker receives the selected commit.",
+                    "Local changes excluded · using the selected commit as the base.",
                     file=sys.stderr,
                 )
     if not selection:
@@ -659,7 +711,11 @@ def launch(args, cloud, directory):
             "Flex forecasts unavailable for some regions. Using the Flex scheduler for those zones.",
             file=sys.stderr,
         )
-    archive = worker.package(directory)
+    if source:
+        report["repository_id"] = restore.repository_id(
+            source.origin, source.name, source.branch
+        )
+    archive = worker.package(directory, source)
     match = selection["match"]
     if match not in ("exact", "compatible"):
         match = "fallback"
@@ -671,7 +727,7 @@ def launch(args, cloud, directory):
         )
         if not args.json:
             print(
-                f"Lease {STATE}/{name}.json\nRetire early with allocate release {name}",
+                f"Lease {path_for(name, lease['owner'])}\nRetire early with allocate release {name}",
                 file=sys.stderr,
             )
         host = lifecycle.connection(cloud, lease)

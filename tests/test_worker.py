@@ -15,7 +15,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from allocator import capacity_advisor, config, leases, preempt, worker
+from allocator import (
+    capacity_advisor,
+    config,
+    leases,
+    preempt,
+    recovery,
+    restore,
+    worker,
+)
 
 
 def git(repo, *args):
@@ -23,7 +31,7 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
 
 
-class GitWorker(unittest.TestCase):
+class WorkerCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(
@@ -51,10 +59,106 @@ class GitWorker(unittest.TestCase):
         git(self.repo, "commit", "-qm", "launch")
         self.revision = git(self.repo, "rev-parse", "HEAD")
         (self.root / "launch-revision").write_text(self.revision)
+        (self.root / "launch-branch").write_text("main")
         (self.root / "launch-project").write_text("demo")
         self.enterContext(patch.object(preempt, "ROOT", self.root))
         self.enterContext(patch.object(Path, "home", return_value=self.root))
 
+    def _install(self, source):
+        """Run the actual remote command in a temporary HOME with synthetic SSH."""
+        home = self.root / "worker"
+        home.mkdir()
+        settings = config.Settings(
+            project="demo-project",
+            account="host@example.invalid",
+            regions=("us-west1",),
+            workflow_region="us-west1",
+            nat="existing",
+        )
+        vm = {"name": "allocate-cpu-1-2", "model": "STANDARD"}
+        for name, command in (("hostname", "echo " + vm["name"]), ("sudo", "exit 0")):
+            path = home / name
+            path.write_text("#!/bin/sh\n" + command + "\n")
+            path.chmod(0o700)
+        archive = worker.package(self.root, source)
+        with tarfile.open(archive) as payload:
+            self.assertIn("allocator/nat.yaml", payload.getnames())
+            self.assertIn("allocator/environment.py", payload.getnames())
+            self.assertIn("allocator/config.py", payload.getnames())
+            self.assertEqual("source.bundle" in payload.getnames(), source is not None)
+            self.assertFalse(
+                any(
+                    "/.git" in name or "config.toml" in name
+                    for name in payload.getnames()
+                )
+            )
+        host = (vm, ["ssh"], ["--", "-a", "-T"])
+        with patch.object(worker.progress, "run_setup") as run:
+            worker.install(
+                host,
+                archive,
+                source,
+                cloud=Mock(settings=settings),
+                seed=False,
+                match="fallback",
+            )
+        args = run.call_args.args[0]
+        self.assertEqual(args[-3:], ["--", "-a", "-T"])
+        command = args[1].removeprefix("--command=")
+        self.assertNotIn(settings.account, command)
+        with archive.open("rb") as data:
+            result = subprocess.run(
+                ["bash", "-c", command],
+                cwd=home,
+                env=dict(
+                    os.environ,
+                    HOME=str(home),
+                    PATH=str(home) + os.pathsep + os.environ["PATH"],
+                ),
+                stdin=data,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertFalse((home / "tools/allocate/source.bundle").exists())
+        self.assertFalse((home / "tools/allocate/recovery.tar.gz").exists())
+        with (
+            patch.object(Path, "home", return_value=home),
+            patch.object(config, "_context", side_effect=AssertionError),
+        ):
+            nested = config.resolve()
+        self.assertEqual(nested.project, settings.project)
+        self.assertEqual(nested.account, settings.service_account)
+        self.assertEqual(nested.regions, settings.regions)
+        self.assertEqual(nested.nat, "existing")
+        self.assertTrue((home / ".local/bin/allocate").is_file())
+        return home, result
+
+    def _recovery_client(self):
+        """Attach a test worker identity and leave the upload command to the test."""
+        client = self.enterContext(patch.object(preempt, "Cloud")).return_value
+        account = "worker@example.invalid"
+        client.account = client.service_account = account
+        client.project = "demo-project"
+        values = {
+            "instance/service-accounts/default/email": account,
+            "project/project-id": client.project,
+            "project/numeric-project-id": "123",
+            "instance/name": "allocate-cpu-1-2",
+            "instance/attributes/allocate-owner": "a" * 32,
+            "instance/attributes/allocate-repository": "b" * 32,
+        }
+        self.enterContext(
+            patch.object(
+                preempt, "metadata", side_effect=lambda name: (values[name], None)
+            )
+        )
+        self.enterContext(patch("allocator.metadata.read", preempt.metadata))
+        self.enterContext(patch.object(preempt, "verify_bucket"))
+        return client
+
+
+class GitWorker(WorkerCase):
     def test_dirty_local_checkout_only_sends_committed_branch(self):
         git(
             self.repo, "remote", "add", "origin", "https://token@host.invalid/user/demo"
@@ -114,75 +218,6 @@ class GitWorker(unittest.TestCase):
         git(self.repo, "tag", "version")
         with self.assertRaisesRegex(ValueError, "branch"):
             worker.prepare(self.repo, "version", self.root)
-
-    def _install(self, source):
-        """Run the actual remote command in a temporary HOME with synthetic SSH."""
-        home = self.root / "worker"
-        home.mkdir()
-        settings = config.Settings(
-            project="demo-project",
-            account="host@example.invalid",
-            regions=("us-west1",),
-            workflow_region="us-west1",
-            nat="existing",
-        )
-        vm = {"name": "allocate-cpu-1-2", "model": "STANDARD"}
-        for name, command in (("hostname", "echo " + vm["name"]), ("sudo", "exit 0")):
-            path = home / name
-            path.write_text("#!/bin/sh\n" + command + "\n")
-            path.chmod(0o700)
-        archive = worker.package(self.root)
-        with tarfile.open(archive) as payload:
-            self.assertIn("allocator/nat.yaml", payload.getnames())
-            self.assertIn("allocator/environment.py", payload.getnames())
-            self.assertIn("allocator/config.py", payload.getnames())
-            self.assertEqual("source.bundle" in payload.getnames(), source is not None)
-            self.assertFalse(
-                any(
-                    "/.git" in name or "config.toml" in name
-                    for name in payload.getnames()
-                )
-            )
-        host = (vm, ["ssh"], ["--", "-a", "-T"])
-        with patch.object(worker.progress, "run_setup") as run:
-            worker.install(
-                host,
-                archive,
-                source,
-                cloud=Mock(settings=settings),
-                seed=False,
-                match="fallback",
-            )
-        args = run.call_args.args[0]
-        self.assertEqual(args[-3:], ["--", "-a", "-T"])
-        command = args[1].removeprefix("--command=")
-        self.assertNotIn(settings.account, command)
-        with archive.open("rb") as data:
-            result = subprocess.run(
-                ["bash", "-c", command],
-                cwd=home,
-                env=dict(
-                    os.environ,
-                    HOME=str(home),
-                    PATH=str(home) + os.pathsep + os.environ["PATH"],
-                ),
-                stdin=data,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        self.assertFalse((home / "tools/allocate/source.bundle").exists())
-        with (
-            patch.object(Path, "home", return_value=home),
-            patch.object(config, "_context", side_effect=AssertionError),
-        ):
-            nested = config.resolve()
-        self.assertEqual(nested.project, settings.project)
-        self.assertEqual(nested.account, settings.service_account)
-        self.assertEqual(nested.regions, settings.regions)
-        self.assertEqual(nested.nat, "existing")
-        self.assertTrue((home / ".local/bin/allocate").is_file())
-        return home, result
 
     def test_shell_installs_git_identity_with_pinned_commit(self):
         url = "git@host.invalid:team/demo.git"
@@ -251,7 +286,7 @@ class GitWorker(unittest.TestCase):
         (pointers / good).write_text("b" * 64 + "\n")
         (pointers / ("c" * 64 + ".sha256")).symlink_to(pointers / good)
         (pointers / ("d" * 64 + ".sha256")).write_text("invalid")
-        archive = preempt.snapshot(self.repo, self.revision, self.root)
+        archive = recovery.snapshot(self.repo, self.revision, self.root)
         with tarfile.open(archive) as data:
             self.assertEqual(
                 set(data.getnames()),
@@ -277,27 +312,6 @@ class GitWorker(unittest.TestCase):
         ):
             preempt.save_project("demo")
 
-    def _recovery_client(self):
-        """Attach a test worker identity and leave the upload command to the test."""
-        client = self.enterContext(patch.object(preempt, "Cloud")).return_value
-        account = "worker@example.invalid"
-        client.account = client.service_account = account
-        client.project = "demo-project"
-        values = {
-            "instance/service-accounts/default/email": account,
-            "project/project-id": client.project,
-            "project/numeric-project-id": "123",
-            "instance/name": "allocate-cpu-1-2",
-        }
-        self.enterContext(
-            patch.object(
-                preempt, "metadata", side_effect=lambda name: (values[name], None)
-            )
-        )
-        self.enterContext(patch("allocator.metadata.read", preempt.metadata))
-        self.enterContext(patch.object(preempt, "verify_bucket"))
-        return client
-
     def test_backup_checks_identity_and_upload_integrity(self):
         client = self._recovery_client()
         original = subprocess.run
@@ -317,11 +331,15 @@ class GitWorker(unittest.TestCase):
         self.enterContext(patch.object(preempt.subprocess, "run", side_effect=dispatch))
         self.assertIn("preview · 0 tracked", preempt.save_here(dry_run=True))
         self.assertEqual(uploads, [])
-        self.assertIn(
-            "gs://original-bucket/allocate/recovery/allocate-cpu-1-2/",
-            preempt.save_here(),
-        )
+        message = preempt.save_here()
         self.assertEqual(len(uploads), 1)
+        key = uploads[0][-1].removeprefix("gs://original-bucket/")
+        self.assertTrue(
+            key.startswith(f"allocate/recovery/{'a' * 32}/{'b' * 32}/{self.revision}/")
+        )
+        self.assertIn(restore.recovery_id(key), message)
+        self.assertIn("gs://original-bucket", message)
+        self.assertNotIn(key, message)
         self.assertIn("--project=demo-project", uploads[0])
         self.assertIn("--account=" + client.service_account, uploads[0])
         self.assertIn("--if-generation-match=0", uploads[0])
@@ -381,6 +399,7 @@ class Workers(unittest.TestCase):
                 "zone",
                 "subnet",
                 service_account="worker@example.invalid",
+                owner="f" * 32,
             )
             self.assertEqual(
                 body["scheduling"].get("preemptionNoticeDuration"),

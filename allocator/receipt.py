@@ -17,6 +17,13 @@ def show_selection(selection, *, indent=7, limit=None):
         print(f"{prefix}… and {len(changes) - limit} more")
 
 
+def saved_work(saved):
+    """Show the save ID and any commits made after launch."""
+    if saved["head"] != saved["base"]:
+        return f"{saved['id']} · HEAD {saved['head'][:12]}"
+    return saved["id"]
+
+
 def emit(kind, lease, direct, *, as_json=False):
     """Emit a single receipt after setup, before opening any interactive session."""
     if as_json:
@@ -58,7 +65,11 @@ def emit(kind, lease, direct, *, as_json=False):
         field("Project", lease["code_project"])
         field("Branch", lease["branch"])
         if lease.get("revision"):
-            field("Commit", lease["revision"])
+            field(
+                "Launch commit" if lease.get("restore") else "Commit", lease["revision"]
+            )
+        if saved := lease.get("restore"):
+            field("Restored", saved_work(saved))
     if lease.get("preemption_notice_seconds"):
         field("Spot notice", f"{lease['preemption_notice_seconds']}s")
     if lease.get("build_source"):

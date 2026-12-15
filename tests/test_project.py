@@ -118,6 +118,7 @@ class ProjectTests(unittest.TestCase):
                 "lease",
                 "a",
                 "b",
+                owner="a" * 32,
                 service_account=SERVICE_ACCOUNT,
             )["disks"][0]["initializeParams"]["sourceImage"],
             "image",
@@ -225,9 +226,10 @@ class ProjectTests(unittest.TestCase):
         vm = insert_body(
             req,
             "allocate-cpu-123-4",
-            "lease",
+            "f" * 32,
             "zone",
             "subnet",
+            owner="a" * 32,
             service_account=SERVICE_ACCOUNT,
         )
         self.assertNotIn("serviceAccounts", vm)
@@ -242,17 +244,18 @@ class ProjectTests(unittest.TestCase):
         target["source"] = "a-target"
         record = {
             "project": CLOUD_PROJECT,
-            "lease": "lease",
+            "lease": "f" * 32,
+            "owner": "a" * 32,
             "name": "allocate-cpu-123-4",
             "build_source": "ubuntu",
             "id": "1",
             "disk_id": "2",
         }
         disk = {"name": "allocate-cpu-123-4", "id": "2", "selfLink": "a"}
-        verify(record, vm, disk, project=CLOUD_PROJECT)
+        verify(record, vm, disk, project=CLOUD_PROJECT, owner="a" * 32)
         target["source"] = "someone-else"
         with self.assertRaises(RuntimeError):
-            verify(record, vm, disk, project=CLOUD_PROJECT)
+            verify(record, vm, disk, project=CLOUD_PROJECT, owner="a" * 32)
 
     @patch.object(p, "machine")
     @patch.object(p, "create")
@@ -316,6 +319,7 @@ class ProjectTests(unittest.TestCase):
                 "lease",
                 "zone",
                 "subnet",
+                owner="a" * 32,
                 service_account=SERVICE_ACCOUNT,
             )
             self.assertEqual("serviceAccounts" in vm, attached)

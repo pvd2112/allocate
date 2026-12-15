@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import ssh_config
 from allocator import leases, pricing
 from allocator import lifecycle as lc
+from allocator.ownership import owner_id
 
 
 def at(seconds):
@@ -24,13 +25,20 @@ class LifecycleTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.enterContext(patch.object(leases, "STATE", Path(directory.name)))
         self.output = self.enterContext(redirect_stdout(StringIO()))
+        self.cloud = Mock(project="example-project", account="alice@example.invalid")
+        owner = owner_id(self.cloud)
         self.vm = {
             "name": "allocate-cpu-1-2",
             "zone": "us-west4-b",
             "id": "11",
             "creationTimestamp": at(100),
             "lastStartTimestamp": at(108),
-            "labels": {"workload": "allocate-cpu", "allocate-lease": "lease"},
+            "labels": {
+                "workload": "allocate-cpu",
+                "allocate-lease": "a" * 32,
+                "allocate-owner": owner,
+            },
+            "metadata": {"items": [{"key": "allocate-owner", "value": owner}]},
             "status": "RUNNING",
             "machineType": "machineTypes/e2-standard-2",
             "scheduling": {
@@ -43,7 +51,6 @@ class LifecycleTests(unittest.TestCase):
             ],
             "networkInterfaces": [{}],
         }
-        self.cloud = Mock(project="example-project", account="alice@example.invalid")
         self.inventory = lc.inventory
         self.rows = self.enterContext(
             patch.object(lc, "inventory", return_value=[self.vm])
@@ -55,7 +62,8 @@ class LifecycleTests(unittest.TestCase):
                 "project": self.cloud.project,
                 "zone": self.vm["zone"],
                 "id": "11",
-                "lease": "lease",
+                "lease": "a" * 32,
+                "owner": owner,
                 "disk_id": "22",
                 "model": "SPOT",
                 "seconds": 3600,
@@ -64,14 +72,18 @@ class LifecycleTests(unittest.TestCase):
         )
 
     def test_inventory_filters_private_and_unrelated_workers(self):
-        owned = dict(
-            self.vm, labels={"workload": "allocate-cpu", "allocate-lease": "a" * 32}
-        )
+        owned = self.vm
         rows = [
             owned,
             dict(owned, name="other-cpu-1-2"),
-            dict(owned, labels={"workload": "allocate-cpu"}),
-            dict(owned, labels={"workload": "other", "allocate-lease": "a" * 32}),
+            dict(
+                owned,
+                labels={
+                    "workload": "allocate-cpu",
+                    "allocate-owner": owner_id(self.cloud),
+                },
+            ),
+            dict(owned, labels=dict(owned["labels"], workload="other")),
         ]
         with patch.object(
             lc.subprocess, "check_output", return_value=json.dumps(rows)
@@ -98,9 +110,9 @@ class LifecycleTests(unittest.TestCase):
         self.cloud.project = "other-project"
         with patch.object(leases, "resources") as inspect:
             for action in ("stop", "start", "release"):
-                with self.assertRaisesRegex(RuntimeError, "matching local lease"):
+                with self.assertRaisesRegex(RuntimeError, "No local lease"):
                     lc.manage(self.cloud, action, "cpu")
-            with self.assertRaisesRegex(RuntimeError, "Wrong lease"):
+            with self.assertRaisesRegex(RuntimeError, "No local lease"):
                 lc.manage(self.cloud, "release", self.vm["name"])
             inspect.assert_not_called()
             self.alias.assert_not_called()
@@ -251,6 +263,23 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(lc.usage(vm, rec, 7200, 1608), (1508, 900))
         self.assertEqual(lc.usage(vm, rec, 1100, 1608), (1100, 500))
 
+    def test_disk_replaced_while_waiting_for_nat_cannot_restart(self):
+        vm = self.vm
+        vm.update(status="TERMINATED", lastStopTimestamp=vm["lastStartTimestamp"])
+        disk = {"name": vm["name"], "id": "22", "selfLink": "disk"}
+
+        def wait_for_nat(*args):
+            disk["id"] = "23"
+            return {}
+
+        with (
+            patch.object(leases, "resources", return_value=(vm, disk)),
+            patch.object(lc.network, "ensure", side_effect=wait_for_nat),
+            self.assertRaisesRegex(RuntimeError, "identity changed"),
+        ):
+            lc.manage(self.cloud, "start", "cpu")
+        self.cloud.call.assert_not_called()
+
     def test_ambiguous_or_changed_identity_cannot_release(self):
         with patch.object(leases, "release") as release:
             self.rows.return_value = [self.vm, dict(self.vm, name="allocate-cpu-2-2")]
@@ -360,6 +389,7 @@ class LifecycleTests(unittest.TestCase):
                 "lease2",
                 "zone",
                 "subnet",
+                owner=owner_id(self.cloud),
                 service_account="worker@example.invalid",
             )
         for state in ("RUNNING", "TERMINATED"):

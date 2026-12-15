@@ -60,6 +60,7 @@ def placement(zone):
 class Simulated:
     def __init__(self):
         self.project = "example-project"
+        self.account = "alice@example.invalid"
         self.service_account = "worker@example.invalid"
         self.vm = None
         self.disk = None
@@ -239,6 +240,7 @@ class AllocatorTests(unittest.TestCase):
             "lease",
             "zone",
             SUBNET,
+            owner="a" * 32,
             service_account="worker@example.invalid",
         )
         self.assertTrue(body["machineType"].endswith("/e2-standard-8"))
@@ -262,6 +264,7 @@ class AllocatorTests(unittest.TestCase):
                 "lease",
                 "zone",
                 SUBNET,
+                owner="a" * 32,
                 service_account="worker@example.invalid",
             )
             self.assertNotIn("serviceAccounts", body)
@@ -350,6 +353,7 @@ class AllocatorTests(unittest.TestCase):
                 "id",
                 "zone",
                 SUBNET,
+                owner="a" * 32,
                 service_account="test@example.invalid",
             )
             self.assertEqual(b["serviceAccounts"][0]["email"], "test@example.invalid")
@@ -407,7 +411,7 @@ class LeaseTests(unittest.TestCase):
             patch.object(self.cloud, "project", "another-project"),
             patch.object(self.cloud, "call") as request,
         ):
-            with self.assertRaisesRegex(RuntimeError, "Wrong lease"):
+            with self.assertRaisesRegex(RuntimeError, "No local lease"):
                 leases.release(self.cloud, record["name"])
             request.assert_not_called()
         for changes in ({"workload": "other"}, {"allocate-lease": "different"}):
@@ -567,7 +571,7 @@ class LeaseTests(unittest.TestCase):
                 leases.admit(cloud, CPU, self.report)
             self.assertEqual(len(cloud.attempts), 1)
             if isinstance(failure, TimeoutError):
-                receipt = json.loads(next(self.state.glob("*.json")).read_text())
+                receipt = json.loads(next(self.state.glob("*/*.json")).read_text())
                 self.assertEqual(receipt["status"], "requesting")
 
     def test_stale_advice_is_refreshed(self):

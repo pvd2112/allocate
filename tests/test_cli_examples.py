@@ -19,6 +19,7 @@ from allocator.worker import Source
 CLI = Path(__file__).resolve().parents[1] / "bin/allocate"
 FAMILY = "allocate-demo-cpu"
 VALUES = {
+    "SAVE_ID": "70c85efa29ad",
     "VM_NAME": "allocate-gpu-1700000000-12",
     "IMAGE_NAME": FAMILY + "-" + "a" * 16,
 }
@@ -128,6 +129,10 @@ class ExampleInvocations(unittest.TestCase):
             },
         )
         stub("worker.prepare", self.source)
+        self.restored = replace(self.source, recovery=REPO / "recovery.tar.gz")
+        stub("restore.run")
+        self.saved = {"id": VALUES["SAVE_ID"], "head": "b" * 40, "base": REVISION}
+        stub("restore.prepare", (self.restored, self.saved))
         stub("worker.package")
         stub("worker.install", [])
         net = {"create": False, "subnet": "default", "nat": "shared"}
@@ -151,7 +156,7 @@ class ExampleInvocations(unittest.TestCase):
             "leases.admit",
             dict(
                 base,
-                name="test",
+                name=VALUES["VM_NAME"],
                 zone=zone["zone"],
                 status="allocated",
                 deadline=1700000000,
@@ -159,6 +164,7 @@ class ExampleInvocations(unittest.TestCase):
                 id="1",
                 disk_id="2",
                 lease="test",
+                owner="a" * 32,
                 attempts=[],
                 network=net,
             ),
@@ -221,6 +227,18 @@ class ExampleInvocations(unittest.TestCase):
                 self.assertEqual(
                     self.effects[target].call_count, int("--plan" not in words)
                 )
+            source = None if "--bare" in words else self.source
+            restore = self.effects["restore.prepare"]
+            if "--restore" in words:
+                restore.assert_called_once_with(
+                    self.cloud,
+                    self.source,
+                    self.effects["worker.prepare"].call_args.args[2],
+                    VALUES["SAVE_ID"] if VALUES["SAVE_ID"] in words else "latest",
+                )
+                source = self.restored
+            else:
+                restore.assert_not_called()
             if "--plan" in words:
                 self.effects["iap.setup"].assert_not_called()
                 self.effects["iap.verify"].assert_not_called()
@@ -228,9 +246,8 @@ class ExampleInvocations(unittest.TestCase):
                 install = self.effects["worker.install"].call_args
                 self.assertIs(install.kwargs["cloud"], self.cloud)
                 self.assertEqual(install.kwargs["verbose"], "--verbose" in words)
-                self.assertIs(
-                    install.args[2], None if "--bare" in words else self.source
-                )
+                self.assertIs(install.args[2], source)
+                self.assertIs(self.effects["worker.package"].call_args.args[1], source)
             prepare = self.effects["worker.prepare"]
             if "--bare" in words:
                 prepare.assert_not_called()
@@ -244,6 +261,20 @@ class ExampleInvocations(unittest.TestCase):
                         "main" if "--branch" in words else None,
                     ),
                 )
+        elif command == "restore":
+            run = self.effects["restore.run"]
+            run.assert_called_once()
+            cloud, repo, args = run.call_args.args
+            self.assertIs(cloud, self.cloud)
+            self.assertEqual(repo, REPO)
+            self.assertEqual(
+                args.selector,
+                VALUES["SAVE_ID"] if VALUES["SAVE_ID"] in words else "latest",
+            )
+            self.assertEqual(args.list, "--list" in words)
+            self.assertEqual(args.plan, "--plan" in words)
+            self.assertEqual(args.json, "--json" in words)
+            self.effects["leases.admit"].assert_not_called()
         elif command == "save":
             self.effects["lifecycle.save"].assert_called_once_with(
                 [arg for arg in words[1:] if arg != "--dry-run"],
@@ -315,6 +346,50 @@ class ExampleInvocations(unittest.TestCase):
             )
         else:
             self.cloud.call.assert_not_called()
+
+    def test_restore_before_image_selection_and_admission(self):
+        """Previews and launch receipts name the exact save sent to the installer."""
+        for plan in (False, True):
+            for as_json in (False, True):
+                words = ["cpu", "--restore", VALUES["SAVE_ID"]]
+                if plan:
+                    words.append("--plan")
+                if as_json:
+                    words.append("--json")
+                with (
+                    self.subTest(words=words),
+                    patch.object(sys, "argv", [str(CLI), *words]),
+                    patch(
+                        "allocator.worker.select_image", return_value=(None, "", None)
+                    ) as select,
+                    redirect_stdout(io.StringIO()) as out,
+                    redirect_stderr(io.StringIO()),
+                ):
+                    runpy.run_path(str(CLI), run_name="__main__")
+                    self.assertIs(select.call_args.args[3], self.restored)
+                    if as_json:
+                        self.assertEqual(
+                            json.loads(out.getvalue())["restore"], self.saved
+                        )
+                    else:
+                        self.assertIn(VALUES["SAVE_ID"], out.getvalue())
+                        self.assertIn("HEAD " + self.saved["head"][:12], out.getvalue())
+
+    def test_failed_restore_prevents_launch(self):
+        """Reject incompatible saves before selecting an image or allocating compute."""
+        self.effects["restore.prepare"].side_effect = ValueError("Incompatible save")
+        with (
+            patch.object(
+                sys, "argv", [str(CLI), "gpu", "--duration", "1h", "--restore"]
+            ),
+            patch("allocator.worker.select_image", side_effect=AssertionError),
+            redirect_stdout(io.StringIO()) as out,
+            self.assertRaisesRegex(SystemExit, "Incompatible save"),
+        ):
+            runpy.run_path(str(CLI), run_name="__main__")
+        self.assertEqual(out.getvalue(), "")
+        self.effects["leases.admit"].assert_not_called()
+        self.effects["worker.package"].assert_not_called()
 
     def test_cache_policy_reaches_installer_and_receipt(self):
         """Implicit and explicit checkouts receive the same image decision."""
@@ -445,7 +520,7 @@ class ExampleInvocations(unittest.TestCase):
             ):
                 interrupt(sig)
             self.assertEqual(stop.exception.code, 128 + sig)
-            release.assert_called_once_with(self.cloud, "test")
+            release.assert_called_once_with(self.cloud, VALUES["VM_NAME"])
             self.assertEqual({sig: signal.getsignal(sig) for sig in signals}, previous)
 
     def test_termination_as_setup_failure_unwinds_still_cleans_up(self):
@@ -479,7 +554,7 @@ class ExampleInvocations(unittest.TestCase):
         finally:
             sys.settrace(previous)
         self.assertTrue(sent)
-        release.assert_called_once_with(self.cloud, "test")
+        release.assert_called_once_with(self.cloud, VALUES["VM_NAME"])
 
     def test_signal_during_admission_releases_before_setup(self):
         """Release an admitted lease even if cancellation arrived before the result."""
@@ -501,7 +576,7 @@ class ExampleInvocations(unittest.TestCase):
             runpy.run_path(str(CLI), run_name="__main__")
         self.assertEqual(stop.exception.code, 143)
         self.assertEqual(out.getvalue(), "")
-        release.assert_called_once_with(self.cloud, "test")
+        release.assert_called_once_with(self.cloud, VALUES["VM_NAME"])
         self.effects["worker.install"].assert_not_called()
 
     def test_setup_failure_rolls_back_before_receipt(self):
@@ -515,7 +590,9 @@ class ExampleInvocations(unittest.TestCase):
             self.assertRaisesRegex(SystemExit, "bootstrap failed"),
         ):
             runpy.run_path(str(CLI), run_name="__main__")
-        self.effects["leases.release"].assert_called_once_with(self.cloud, "test")
+        self.effects["leases.release"].assert_called_once_with(
+            self.cloud, VALUES["VM_NAME"]
+        )
         self.effects["lifecycle.connect"].assert_not_called()
         self.assertEqual(out.getvalue(), "")
 
@@ -537,5 +614,5 @@ class ExampleInvocations(unittest.TestCase):
                 except SystemExit as stop:
                     self.assertEqual(stop.code, 0, err.getvalue())
                 self.check_route(words)
-                if "--json" in words and words[0] not in ("init", "doctor"):
+                if "--json" in words and words[0] not in ("init", "doctor", "restore"):
                     json.loads(out.getvalue())

@@ -4,7 +4,7 @@
 
 A researcher can request a private Google Cloud worker from an existing Git checkout, run a locked Python environment and keep work across disposable machines using Git and VIPER. The same commands and defaults apply to every project. User-specific launchers, desktop applications, control services and private credentials are outside this product.
 
-The current candidate covers phases 1 through 4. The [execution checklist](onboarding.md) links each requirement to its positive and negative tests. The remaining phases define release conditions. A passing source review alone does not authorize a package release.
+The current candidate covers phases 1 through 5. The [onboarding](onboarding.md) and [recovery](recovery.md) checklists link each requirement to its positive and negative tests. The remaining phases define release conditions. A passing source review alone does not authorize a package release.
 
 ## Guarantees
 
@@ -27,9 +27,9 @@ A receipt identifies the worker, time limit, placement, image decision, network 
 
 ## Review and release
 
-Every active requirement has one review block and a named success and rejection case. Bind all four to the same source tree. Retain the baseline, patch digest, exact test commands, results and reviewed Git revision. A failed test, an absent observer or a change in reviewed files invalidates the affected evidence. Record human review separately from machine checks. A change in the contract requires a new review of its affected requirements.
+Every active requirement has one review block and a named success and rejection case. Bind all active checks to the same source tree. Retain the baseline, patch digest, exact test commands, results and reviewed Git revision. A failed test, an absent observer or a change in reviewed files invalidates the affected evidence. Record human review separately from machine checks. A change in the contract requires a new review of its affected requirements.
 
-**Phase 5 covers ownership, persistence and restore.** Scope selection and deletion to the authenticated owner within a project. Verify resource identity before destructive actions. Define what happens to untracked files. Provide recovery discovery and restore on fresh compute. Verify tracked changes, launch revision, environment metadata and VIPER pointers through manual saves, release and Spot preemption.
+**Phase 5 covers ownership, persistence and restore.** The [six recovery requirements](recovery.md#verification) cover account and project isolation, Git and VIPER snapshots, save selection, reconstruction on fresh compute, release and interruption handling, and the CLI. A shared service account or writable bucket requires a trusted group of users. Permissions remain the responsibility of the cloud administrator.
 
 **Phase 6 covers distribution and the CLI.** Verify a package name, license and version policy. Include all required scripts, recipes and workflow definitions. Install from a built artifact on Linux and macOS without the source checkout. Verify action-specific help, examples, machine-readable results, preview semantics and exit codes across the command surface.
 

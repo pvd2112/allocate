@@ -116,7 +116,15 @@ def report(repo, revision, *, python):
         return
     unit = "package" if len(installed) == 1 else "packages"
     print(f"Environment ready · {len(installed)} {unit} · Python {version}")
-    project = _manifest(repo, revision, "pyproject.toml").get("project")
+    # Sync consumes restored edits too. Only the VIPER destination stays pinned.
+    manifest = repo / "pyproject.toml"
+    if manifest.is_symlink() or not manifest.is_file():
+        return
+    try:
+        with manifest.open("rb") as stream:
+            project = tomllib.load(stream).get("project")
+    except (OSError, ValueError):
+        return
     if names := libraries(project, installed):
         print("Libraries · " + " · ".join(names))
 

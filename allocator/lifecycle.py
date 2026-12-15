@@ -15,13 +15,15 @@ from ssh_config import role, sync
 from . import leases, network, progress
 from .cloud import Cloud, error_message
 from .leases import deadline, timestamp
+from .ownership import owner_id
 from .project import connection, ssh_route
 
 ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
 
 def inventory(cloud):
-    """List workers carrying matching Allocate names, workloads and lease labels."""
+    """Discover workers for this project and launch account only."""
+    owner = owner_id(cloud)
     progress.stage("Checking VM status")
     output = subprocess.check_output(
         [
@@ -41,7 +43,9 @@ def inventory(cloud):
     result = []
     for vm in json.loads(output):
         labels = vm.get("labels") or {}
-        if not re.fullmatch(r"[0-9a-f]{32}", labels.get("allocate-lease", "")):
+        if labels.get("allocate-owner") != owner or not re.fullmatch(
+            r"[0-9a-f]{32}", labels.get("allocate-lease", "")
+        ):
             continue
         try:
             kind = role(vm["name"])
@@ -87,12 +91,14 @@ def clock(seconds):
 
 def local(cloud, vm):
     """Load only the local lease matching this project, VM and zone."""
-    path = leases.path_for(vm["name"])
+    owner = owner_id(cloud)
+    path = leases.path_for(vm["name"], owner)
     if not path.is_file():
         return {}
     rec = json.loads(path.read_text())
     if (
         rec.get("project") == cloud.project
+        and rec.get("owner") == owner == vm["labels"].get("allocate-owner")
         and rec.get("zone") == vm["zone"]
         and rec.get("name") == vm["name"]
         and rec.get("id") == str(vm["id"])
@@ -182,7 +188,7 @@ def status(cloud, targets):
         print("Stopped VMs retain their disks. Release them when finished.")
 
 
-def select(cloud, short, name=None, *, rows=None):
+def select(cloud, short, name=None, *, rows=None, missing_ok=False):
     """Select exactly one worker, rejecting ambiguous short names."""
     rows = [
         vm
@@ -190,10 +196,14 @@ def select(cloud, short, name=None, *, rows=None):
         if role(vm["name"]) == short and (name is None or vm["name"] == name)
     ]
     if len(rows) > 1:
+        if name:
+            raise RuntimeError(
+                f"Multiple VMs named {name}. Check the zones in allocate status."
+            )
         raise RuntimeError(
             f"Multiple {short} VMs. Use a full VM name from allocate status."
         )
-    if not rows and name:
+    if not rows and name and not missing_ok:
         raise RuntimeError(f"No matching {short} VM named {name}.")
     return rows[0] if rows else None
 
@@ -341,7 +351,7 @@ def checked(cloud, record):
     vm, disk = leases.resources(cloud, "/zones/" + record["zone"], record["name"])
     if not vm:
         raise RuntimeError("VM disappeared. Check allocate status before retrying.")
-    leases.verify(record, vm, disk, project=cloud.project)
+    leases.verify(record, vm, disk, project=cloud.project, owner=owner_id(cloud))
     sched = vm["scheduling"]
     if (
         sched.get("provisioningModel") != record["model"]
@@ -445,6 +455,8 @@ def start(cloud, rec, vm):
                 "Could not confirm the remaining runtime. Check allocate status."
             )
         rec["network"] = network.ensure(cloud, region, rec.get("nat", "ephemeral"))
+        # Provisioning egress may take minutes. Recheck the target before starting it.
+        checked(cloud, rec)
         vm = change(cloud, rec, "start")
     if vm["status"] != "RUNNING":
         raise RuntimeError(f"{name} is {vm['status']}. Check allocate status.")
@@ -554,12 +566,12 @@ def save(targets, *, dry_run=False, instance_id=None, cloud=None):
 
 def save_before_release(cloud, record, name):
     """Check lease identity before SSH. The delete path checks it again after saving."""
-    if record.get("name") != name or record.get("project") != cloud.project:
-        raise RuntimeError("Wrong lease")
+    owner = owner_id(cloud)
+    leases.check_lease(record, name, project=cloud.project, owner=owner)
     vm, disk = leases.resources(cloud, "/zones/" + record["zone"], name)
     if not vm:
         return  # An expired VM can still have a lease to reconcile.
-    leases.verify(record, vm, disk, project=cloud.project)
+    leases.verify(record, vm, disk, project=cloud.project, owner=owner)
     try:
         result = save_one(cloud, dict(vm, zone=record["zone"]))
         if result == "skipped · no project" and record.get("code_project"):
@@ -585,7 +597,8 @@ def manage(cloud, action, target, *, no_save=False):
     else:
         name = target
         short = role(name)
-        vm = None if action == "release" else select(cloud, short, name)
+        # An expired worker may still have a local lease to reconcile.
+        vm = select(cloud, short, name, rows=rows, missing_ok=action == "release")
     if rows is not None:
         children = sorted(
             v["name"] for v in rows if v["labels"].get("allocate-parent") == name
@@ -594,10 +607,10 @@ def manage(cloud, action, target, *, no_save=False):
             raise RuntimeError(
                 f"Release these workers from {name} first: " + ", ".join(children)
             )
-    path = leases.path_for(name)
+    path = leases.path_for(name, owner_id(cloud))
     if not path.is_file():
         raise RuntimeError(
-            f"No local lease for {name}. Run this on the computer that launched it."
+            f"No local lease for {name}. Use the account, project and computer that launched it."
         )
     with path.with_suffix(".lock").open("a") as lock:
         progress.stage(f"Waiting for the {role(name)} lease lock")
