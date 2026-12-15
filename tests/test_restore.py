@@ -9,7 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from allocator import ownership, recovery, restore, worker
+from allocator import ownership, project, recovery, restore, worker
+from allocator.cloud import Cloud
 from tests.test_worker import WorkerCase, git
 
 
@@ -18,6 +19,7 @@ class Discovery(WorkerCase):
         super().setUp()
         self.cloud = SimpleNamespace(
             project="project",
+            workflow_region="us-east4",
             account="user@example.org",
             service_account="worker@example.org",
         )
@@ -81,6 +83,40 @@ class Discovery(WorkerCase):
     def downloads(self):
         self.real_run = subprocess.run
         return patch.object(restore.subprocess, "run", side_effect=self.download)
+
+    def test_project_quota(self):
+        """Charge just the selected project read to the caller's quota project."""
+        with patch.object(Cloud, "refresh"):
+            client = Cloud(self.cloud)
+        client.token = "test"
+        with patch("urllib.request.urlopen") as send:
+            send.return_value.__enter__.return_value.read.return_value = (
+                b'{"projectNumber":"13"}'
+            )
+            self.assertEqual(project.project_number(client), "13")
+            request = send.call_args.args[0]
+            self.assertEqual(request.get_header("X-goog-user-project"), client.project)
+            for url in (
+                request.full_url + "-other",
+                request.full_url + "/other",
+                "/zones",
+            ):
+                client.call(url)
+                self.assertIsNone(
+                    send.call_args.args[0].get_header("X-goog-user-project")
+                )
+            client.account = client.service_account
+            client.call(request.full_url)
+            self.assertIsNone(send.call_args.args[0].get_header("X-goog-user-project"))
+
+    def test_reject_foreign_bucket(self):
+        """A valid account still needs a private bucket belonging to this project."""
+        foreign = self.read_cloud("https://example.invalid/original-bucket")
+        foreign["projectNumber"] = "14"
+        self.cloud.call.side_effect = [{"projectNumber": "13"}, foreign]
+        with self.assertRaisesRegex(ValueError, "foreign bucket"):
+            restore.discover(self.cloud, self.source)
+        self.assertEqual(self.cloud.call.call_count, 2)
 
     def test_latest_compatible(self):
         self.save()
