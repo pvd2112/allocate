@@ -170,45 +170,75 @@ def resources(cloud, scope, name):
     )
 
 
+def _nonblank(value):
+    return isinstance(value, str) and bool(value.strip(" \t\n\r\v\f"))
+
+
 def check_lease(record, name, *, project, owner):
     """Reject foreign records before using their zone or contacting a worker."""
     if (
-        record.get("name") != name
+        not isinstance(record, dict)
+        or record.get("name") != name
+        or not _nonblank(project)
         or record.get("project") != project
         or record.get("owner") != owner
     ):
         raise RuntimeError("Wrong lease for this project and account")
 
 
+def _matches(resource, name, expected_id):
+    """Compute resource IDs are decimal strings, including on the stored lease."""
+    return (
+        isinstance(resource, dict)
+        and isinstance(expected_id, str)
+        and expected_id.isascii()
+        and expected_id.isdecimal()
+        and resource.get("name") == name
+        and resource.get("id") == expected_id
+    )
+
+
+def _attached(attachment, source, *, boot):
+    """Compute can omit boot on a secondary disk. Auto-delete must be explicit."""
+    return (
+        isinstance(attachment, dict)
+        and attachment.get("boot", False) is boot
+        and attachment.get("autoDelete") is True
+        and attachment.get("source") == source
+    )
+
+
 def verify(record, vm, disk, *, project, owner):
     """Require the expected project, worker label, lease and disk identities."""
     name = record["name"]
     check_lease(record, name, project=project, owner=owner)
-    labels = vm.get("labels") or {}
+    if not _matches(vm, name, record.get("id")) or not _matches(
+        disk, name, record.get("disk_id")
+    ):
+        raise RuntimeError("Instance or disk identity changed, refusing to act")
+
+    labels = vm.get("labels")
+    attachments = vm.get("disks")
+    link = disk.get("selfLink")
     if (
-        not owns(vm, owner)
+        not isinstance(labels, dict)
+        or not owns(vm, owner)
         or attribute(vm, "allocate-repository") != record.get("repository_id")
         or labels.get("workload") != PREFIX[role(name)]
-        or not re.fullmatch("[0-9a-f]{32}", record.get("lease", ""))
-        or not (record.get("id") and record.get("disk_id"))
-        or not disk
-        or vm["name"] != name
-        or disk["name"] != name
+        or not isinstance(record.get("lease"), str)
+        or not re.fullmatch("[0-9a-f]{32}", record["lease"])
         or labels.get("allocate-lease") != record["lease"]
-        or vm.get("id") != record["id"]
-        or disk.get("id") != record["disk_id"]
-        or len(vm["disks"]) != (2 if record.get("build_source") else 1)
-        or not vm["disks"][0].get("boot")
-        or not vm["disks"][0].get("autoDelete")
-        or vm["disks"][0]["source"] != disk["selfLink"]
+        or not _nonblank(link)
+        or not isinstance(attachments, list)
+        or len(attachments) != (2 if record.get("build_source") else 1)
+        or not _attached(attachments[0], link, boot=True)
     ):
         raise RuntimeError("Instance or disk identity changed, refusing to act")
     if record.get("build_source"):
-        extra = vm["disks"][1]
+        extra = attachments[1]
         if (
-            extra.get("deviceName") != "image-target"
-            or not extra.get("autoDelete")
-            or extra.get("source") != disk["selfLink"] + "-target"
+            not _attached(extra, link + "-target", boot=False)
+            or extra.get("deviceName") != "image-target"
         ):
             raise RuntimeError("Image target changed, refusing to act")
 
@@ -228,7 +258,7 @@ def release(cloud, name):
         verify(record, vm, disk, project=cloud.project, owner=owner)
         if record.get("build_source"):
             target = cloud.call(f"{scope}/disks/{name}-target")
-            if record.get("target_id") != target["id"]:
+            if not _matches(target, name + "-target", record.get("target_id")):
                 raise RuntimeError("Image target disk was replaced")
         kind = role(name).upper()
         progress.stage(f"Deleting {kind} in {record['zone']}")

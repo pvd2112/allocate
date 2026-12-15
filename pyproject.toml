@@ -31,4 +31,10 @@ source-include = [
     "docs/**",
     "tests/**",
     "tools/check_install.py",
+    "tools/check_release.py",
+    "tools/release_cases.py",
+    "lean/*.lean",
+    "lean/lean-toolchain",
+    "lean/lakefile.toml",
+    "lean/lake-manifest.json",
 ]

@@ -34,3 +34,14 @@ Every active requirement has one review block and a named success and rejection 
 **Phase 6 covers distribution and the CLI.** Verify a package name, license and version policy. Include all required scripts, recipes and workflow definitions. Install from a built artifact on Linux and macOS without the source checkout. Verify action-specific help, examples, machine-readable results, preview semantics and exit codes across the command surface.
 
 **Phase 7 covers independent acceptance.** Exercise fresh and administrator-prepared projects under an independent identity. Include public and private Git repositories, new and existing VIPER destinations, CPU and GPU launches, nested launches, image creation and deletion, a real interruption and reconstruction. Test two users sharing a project. Confirm disk and NAT cleanup and verify artifact bytes after retrieval. Record the exact package and environment used. Publish a versioned package only after these conditions and release approval.
+
+## Phase 7 release policy pilot
+
+AL-REQ-07A covers the attempted DELETE sequence for an existing VM. AL-PB-07A ties the [Lean policy and its input decoder](release-checker.md) to the same revision as the Python release path.
+
+| Check | Expected case | Rejection case |
+| --- | --- | --- |
+| AL-VR-07A · Resource identity and deletion | [ReleasePolicy.test_agreement](../tests/test_release_policy.py) | `test_reject_mismatch` |
+| AL-VR-07B · Bind the checker reply | [ReleaseChecker.test_bound_reply](../tests/test_release_checker.py) | `test_reject_unbound` |
+
+Require a clean Lean build, a recorded executable digest and agreement on every observed case. Deliberately altered frames must fail. Retain these results alongside the full Python suite and the reviewed revision. A passing pilot leaves the independent acceptance requirements open.

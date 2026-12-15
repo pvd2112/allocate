@@ -134,6 +134,8 @@ python3 -B tools/check_install.py dist/*.whl
 
 The tests use disposable Git checkouts and simulated cloud responses. The [installation check](docs/distribution.md) installs the wheel offline and exercises the worker payload outside the checkout.
 
+The [release checker](docs/release-checker.md) compares attempted deletions with a Lean specification during development. It runs separately from the installed CLI.
+
 ## License
 
 [MIT](LICENSE)

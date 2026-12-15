@@ -1,0 +1,10 @@
+name = "allocateRelease"
+version = "0.1.0"
+defaultTargets = ["releaseCheck"]
+
+[[lean_lib]]
+name = "Release"
+
+[[lean_exe]]
+name = "releaseCheck"
+root = "Probe"
