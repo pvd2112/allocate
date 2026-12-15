@@ -15,7 +15,7 @@ from ssh_config import role, sync
 from . import leases, network, progress
 from .cloud import Cloud, error_message
 from .leases import deadline, timestamp
-from .ownership import owner_id
+from .ownership import owner_id, owns
 from .project import connection, ssh_route
 
 ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
@@ -35,6 +35,7 @@ def inventory(cloud):
             f"--account={cloud.account}",
             (
                 "--format=json(name,id,zone,status,labels,creationTimestamp,machineType,"
+                'metadata.items.filter("key~^allocate-owner$"),'
                 "disks[].boot,disks[].diskSizeGb,lastStartTimestamp,lastStopTimestamp,"
                 "scheduling,resourceStatus.scheduling.terminationTimestamp)"
             ),
@@ -43,7 +44,7 @@ def inventory(cloud):
     result = []
     for vm in json.loads(output):
         labels = vm.get("labels") or {}
-        if labels.get("allocate-owner") != owner or not re.fullmatch(
+        if not owns(vm, owner) or not re.fullmatch(
             r"[0-9a-f]{32}", labels.get("allocate-lease", "")
         ):
             continue
@@ -98,7 +99,8 @@ def local(cloud, vm):
     rec = json.loads(path.read_text())
     if (
         rec.get("project") == cloud.project
-        and rec.get("owner") == owner == vm["labels"].get("allocate-owner")
+        and rec.get("owner") == owner
+        and owns(vm, owner)
         and rec.get("zone") == vm["zone"]
         and rec.get("name") == vm["name"]
         and rec.get("id") == str(vm["id"])
@@ -584,6 +586,17 @@ def save_before_release(cloud, record, name):
         ) from error
 
 
+def check_children(name, rows):
+    """Keep the parent alive while it holds leases for nested workers."""
+    children = sorted(
+        v["name"] for v in rows if v["labels"].get("allocate-parent") == name
+    )
+    if children:
+        raise RuntimeError(
+            f"Release these workers from {name} first: " + ", ".join(children)
+        )
+
+
 def manage(cloud, action, target, *, no_save=False):
     """Serialize stop, start and release against a verified local lease."""
     if action not in ("stop", "start", "release"):
@@ -600,13 +613,7 @@ def manage(cloud, action, target, *, no_save=False):
         # An expired worker may still have a local lease to reconcile.
         vm = select(cloud, short, name, rows=rows, missing_ok=action == "release")
     if rows is not None:
-        children = sorted(
-            v["name"] for v in rows if v["labels"].get("allocate-parent") == name
-        )
-        if children:
-            raise RuntimeError(
-                f"Release these workers from {name} first: " + ", ".join(children)
-            )
+        check_children(name, rows)
     path = leases.path_for(name, owner_id(cloud))
     if not path.is_file():
         raise RuntimeError(
@@ -624,6 +631,8 @@ def manage(cloud, action, target, *, no_save=False):
         if action == "release":
             if not no_save:
                 save_before_release(cloud, record or json.loads(path.read_text()), name)
+            # A worker can launch a child while the parent is saving or waiting for the lock.
+            check_children(name, inventory(cloud))
             released = leases.release(cloud, name)
             clear(cloud, role(name), name)
             print(f"Released {name} and its boot disk.", flush=True)

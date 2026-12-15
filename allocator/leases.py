@@ -16,7 +16,7 @@ from ssh_config import PREFIX, role
 from . import capacity_advisor as advisor
 from . import network, progress
 from .cloud import error_message
-from .ownership import owner_id
+from .ownership import attribute, owner_id, owns
 
 STATE = Path.home() / ".local/state/allocate/leases"
 NOTICE_SECONDS = 120
@@ -186,14 +186,9 @@ def verify(record, vm, disk, *, project, owner):
     name = record["name"]
     check_lease(record, name, project=project, owner=owner)
     labels = vm.get("labels") or {}
-    attributes = {
-        item["key"]: item.get("value")
-        for item in vm.get("metadata", {}).get("items", [])
-    }
     if (
-        labels.get("allocate-owner") != owner
-        or attributes.get("allocate-owner") != owner
-        or attributes.get("allocate-repository") != record.get("repository_id")
+        not owns(vm, owner)
+        or attribute(vm, "allocate-repository") != record.get("repository_id")
         or labels.get("workload") != PREFIX[role(name)]
         or not re.fullmatch("[0-9a-f]{32}", record.get("lease", ""))
         or not (record.get("id") and record.get("disk_id"))

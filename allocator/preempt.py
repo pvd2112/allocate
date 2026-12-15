@@ -199,6 +199,7 @@ def save_project(project, *, dry_run=False, spot=False):
         raise ValueError("Invalid launch revision")
     name = viper_bucket(repo, rev)
     if not name:
+        recovery.check_index(repo)
         head = subprocess.check_output(
             ["git", "--no-replace-objects", "rev-parse", "HEAD"], cwd=repo, text=True
         ).strip()

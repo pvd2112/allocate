@@ -91,6 +91,70 @@ class Recovery(unittest.TestCase):
         git(self.source, "stash", "push", "-q")
         self.assertTrue(recovery.has_other_work(self.source))
 
+    def test_reject_linked_worktree(self):
+        other = self.root / "other"
+        git(self.source, "worktree", "add", "-q", "--detach", other)
+        (other / "model").write_text("edited separately")
+        self.assertTrue(recovery.has_other_work(self.source))
+
+    def test_reject_intent_to_add(self):
+        (self.source / "new").write_text("partial")
+        git(self.source, "add", "-N", "new")
+        with self.assertRaisesRegex(ValueError, "git add"):
+            self.save()
+
+    def test_reject_file_directory_transitions(self):
+        model = self.source / "model"
+        model.unlink()
+        model.mkdir()
+        (model / "data").write_text("new")
+        git(self.source, "add", "-A")
+        with self.assertRaisesRegex(ValueError, "file-to-directory"):
+            self.save()
+        git(self.source, "commit", "-qm", "directory")
+        self.base = git(self.source, "rev-parse", "HEAD")
+        (model / "data").unlink()
+        model.rmdir()
+        model.write_text("restored")
+        git(self.source, "add", "-A")
+        with self.assertRaisesRegex(ValueError, "file-to-directory"):
+            self.save()
+
+    def test_replay_rejects_normalized_manifest_before_save(self):
+        (self.source / ".gitattributes").write_text("uv.lock text eol=crlf\n")
+        git(self.source, "add", ".gitattributes")
+        (self.source / "uv.lock").write_bytes(b"updated\r\n")
+        with self.assertRaisesRegex(ValueError, "manifests"):
+            self.save()
+
+    def test_reject_case_collisions_in_files_and_directories(self):
+        # Materialize the source index directly, even on a case-insensitive host.
+        git(self.source, "config", "core.ignorecase", "false")
+        git(self.dest, "config", "core.ignorecase", "true")
+        blob = git(self.source, "rev-parse", "HEAD:model")
+        for paths in (("Cat", "cat"), ("Cat/a", "cat/b")):
+            with self.subTest(paths=paths):
+                git(self.source, "read-tree", "HEAD")
+                for path in paths:
+                    git(
+                        self.source,
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        "100644",
+                        blob,
+                        path,
+                    )
+                branch, head, staged, _ = recovery.state(self.source)
+                captured = (branch, head, staged, b""), recovery.pointers(self.source)
+                archive = recovery.snapshot(
+                    self.source, self.base, self.root, captured=captured
+                )
+                with self.assertRaisesRegex(ValueError, "case-sensitive"):
+                    recovery.apply(self.dest, archive, self.base)
+                self.assertFalse((self.dest / "Cat").exists())
+                self.assertEqual(git(self.dest, "status", "--porcelain"), "")
+
     def test_round_trip(self):
         self.edits()
         origin = git(self.dest, "remote", "get-url", "origin")

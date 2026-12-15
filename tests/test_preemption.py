@@ -128,10 +128,25 @@ class Preemption(WorkerCase):
                 preempt.save_here()
             backup.assert_not_called()
 
-    def test_reject_stash_without_destination(self):
+    def remove_destination(self):
         git(self.repo, "rm", "-q", "viper.toml")
         git(self.repo, "commit", "-qm", "No cloud destination")
         (self.root / "launch-revision").write_text(git(self.repo, "rev-parse", "HEAD"))
+
+    def test_reject_hidden_edits_without_destination(self):
+        self.remove_destination()
+        for flag in ("skip-worktree", "assume-unchanged"):
+            with self.subTest(flag=flag):
+                git(self.repo, "update-index", "--" + flag, "file")
+                (self.repo / "file").write_text("hidden edit")
+                self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+                with self.assertRaisesRegex(ValueError, "index"):
+                    preempt.save_here()
+                git(self.repo, "update-index", "--no-" + flag, "file")
+                git(self.repo, "restore", "file")
+
+    def test_reject_stash_without_destination(self):
+        self.remove_destination()
         (self.repo / "file").write_text("only in stash")
         git(self.repo, "stash", "push", "-q")
         with self.assertRaisesRegex(ValueError, "no VIPER"):

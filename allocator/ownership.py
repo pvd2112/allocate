@@ -25,3 +25,19 @@ def owner_id(cloud):
     if not re.fullmatch("[0-9a-f]{32}", owner):
         raise RuntimeError("Invalid Allocate worker owner.")
     return owner
+
+
+def attribute(vm, key):
+    """Read an instance metadata attribute by its exact key."""
+    items = (vm.get("metadata") or {}).get("items") or []
+    values = [item.get("value") for item in items if item.get("key") == key]
+    if len(values) > 1:
+        raise RuntimeError("Ambiguous worker metadata. Check the instance identity.")
+    return values[0] if values else None
+
+
+def owns(vm, owner):
+    """Require the discovery label to agree with the identity used on the worker."""
+    return (vm.get("labels") or {}).get("allocate-owner") == owner and attribute(
+        vm, "allocate-owner"
+    ) == owner

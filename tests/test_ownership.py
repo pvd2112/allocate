@@ -99,6 +99,29 @@ class Ownership(unittest.TestCase):
             save.assert_not_called()
             call.assert_not_called()
 
+    def test_mislabeled_worker_cannot_be_selected_for_ssh_or_save(self):
+        name = self.launch(self.alice)["name"]
+        vm = self.alice.vm
+        foreign = {"key": "allocate-owner", "value": owner_id(self.bob)}
+        for attributes in (None, {"items": []}, {"items": [foreign]}):
+            with (
+                self.subTest(metadata=attributes),
+                patch.object(
+                    lifecycle.subprocess,
+                    "check_output",
+                    return_value=json.dumps([dict(vm, metadata=attributes)]),
+                ),
+                patch.object(lifecycle, "connect") as connect,
+                patch.object(lifecycle, "save_one") as save,
+            ):
+                self.assertEqual(lifecycle.inventory(self.alice), [])
+                with self.assertRaisesRegex(RuntimeError, "No matching"):
+                    lifecycle.refresh(self.alice, "cpu", name)
+                with self.assertRaisesRegex(ValueError, "No matching"):
+                    lifecycle.save([name], cloud=self.alice)
+                connect.assert_not_called()
+                save.assert_not_called()
+
     def test_unverified_worker_cannot_assume_an_owner(self):
         worker = self.bob
         worker.account = worker.service_account

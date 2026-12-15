@@ -92,6 +92,7 @@ class LifecycleTests(unittest.TestCase):
         args = query.call_args.args[0]
         self.assertIn(f"--project={self.cloud.project}", args)
         self.assertIn(f"--account={self.cloud.account}", args)
+        self.assertIn('metadata.items.filter("key~^allocate-owner$")', args[-1])
 
     def test_read_only_ssh_refresh_uses_current_client(self):
         with patch.object(lc, "connection") as establish:
@@ -405,6 +406,26 @@ class LifecycleTests(unittest.TestCase):
                         )
                 delete.assert_not_called()
                 save.assert_not_called()
+
+    def test_child_started_during_save_cancels_release(self):
+        name = self.vm["name"]
+        child = {
+            "name": "allocate-gpu-1-3",
+            "labels": {"allocate-parent": name},
+        }
+
+        def save(*args):
+            self.rows.return_value = [self.vm, child]
+
+        with (
+            patch.object(lc, "save_before_release", side_effect=save) as snapshot,
+            patch.object(leases, "release") as delete,
+            self.assertRaisesRegex(RuntimeError, "allocate-gpu-1-3"),
+        ):
+            lc.manage(self.cloud, "release", name)
+        snapshot.assert_called_once()
+        delete.assert_not_called()
+        self.alias.assert_not_called()
 
     def test_stopped_cost_on_another_host(self):
         vm = dict(

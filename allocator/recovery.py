@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import zlib
 from pathlib import Path
 
@@ -65,7 +66,10 @@ def _branch(repo):
 
 
 def has_other_work(repo):
-    """Detect commits outside the one branch included in a recovery."""
+    """Other worktrees and unmerged branches cannot travel in a branch snapshot."""
+    trees = _git(repo, "worktree", "list", "--porcelain").splitlines()
+    if sum(line.startswith(b"worktree ") for line in trees) > 1:
+        return True
     return bool(
         _git(
             repo,
@@ -98,11 +102,19 @@ def _changes(repo, base, *tree, env=None):
                 "Recovery requires regular files. Check symlinks and submodules."
             )
         changed[os.fsdecode(path)] = old == b":000000"
+    if any(str(parent) in changed for path in changed for parent in Path(path).parents):
+        raise ValueError(
+            "Save file-to-directory replacements separately before recovery"
+        )
     return changed
 
 
-def _check_index(repo):
+def check_index(repo):
     """Git may hide edited paths from both status and diff."""
+    if _git(
+        repo, *DIFF, "--name-only", "--diff-filter=A", "--ita-invisible-in-index", "--"
+    ):
+        raise ValueError("Stage intent-to-add files with git add before recovery")
     for row in _git(repo, "ls-files", "--stage", "-v", "-z").split(b"\0"):
         if row and not row.startswith(b"H "):
             raise ValueError(
@@ -118,7 +130,7 @@ def state(repo):
     """Read the named branch, pinned head and both layers of tracked edits."""
     branch = _branch(repo)
     head = _git(repo, "rev-parse", "HEAD").decode().strip()
-    _check_index(repo)
+    check_index(repo)
     diff = (*DIFF, "--binary", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
     staged = _git(repo, *diff, "--cached", head, "--")
     working = _git(repo, *diff, "--")
@@ -197,6 +209,8 @@ def snapshot(repo: Path, revision: str, directory: Path, *, captured=None) -> Pa
             out.addfile(member, io.BytesIO(data))
         if out.offset + tarfile.RECORDSIZE > LIMIT:
             raise ValueError("Recovery archive exceeds 64 MiB")
+    # A save can be the last copy of this worker. Replay its actual archive first.
+    _replay(repo, archive, revision, isolated=True, checkout=False)
     return archive
 
 
@@ -295,17 +309,6 @@ def _trees(repo, tmp, env, meta, entries):
         raise ValueError("Recovery environment differs from its saved manifests")
     for name, data in entries.items():
         # New VIPER pointers belong in the working tree, never in the staged tree.
-        path = repo / name
-        if path.resolve() != path:
-            raise ValueError("Unsafe VIPER pointer path")
-        if path.exists():
-            if (
-                not path.is_file()
-                or path.stat().st_size > 65
-                or path.read_bytes() != data
-            ):
-                raise ValueError("Conflicting VIPER pointer")
-            continue
         oid = (
             _git(repo, "hash-object", "-w", "--stdin", data=data, env=env)
             .decode()
@@ -315,6 +318,60 @@ def _trees(repo, tmp, env, meta, entries):
     if entries:
         trees[-1] = _git(repo, "write-tree", env=env).decode().strip()
     return *trees, files
+
+
+def _check_case(repo, tree, env):
+    """A case-insensitive checkout must represent every file and directory."""
+    if (
+        _git(repo, "config", "--bool", "--default=false", "core.ignorecase").strip()
+        == b"true"
+    ):
+        names = _git(repo, "ls-tree", "-rtz", "--name-only", tree, env=env).split(b"\0")
+        folded = {
+            unicodedata.normalize("NFD", os.fsdecode(name)).casefold() for name in names
+        }
+        if len(names) != len(folded):
+            raise ValueError(
+                "Conflicting path names. Restore on a case-sensitive filesystem."
+            )
+
+
+def _replay(repo, archive, revision, *, isolated, checkout):
+    """Share archive checks across save, preview, local restore and fresh workers."""
+    meta, entries = _read(archive)
+    if (
+        not OID.fullmatch(revision)
+        or revision != meta.get("base")
+        or _branch(repo) != meta.get("branch")
+    ):
+        raise ValueError("Recovery requires the original launch branch and commit")
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory).resolve()
+        env = {}
+        if isolated:
+            objects = tmp / "objects"
+            objects.mkdir()
+            original = _git(
+                repo, "rev-parse", "--path-format=absolute", "--git-path", "objects"
+            )
+            env["GIT_OBJECT_DIRECTORY"] = str(objects)
+            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(original.strip())
+        staged, working, files = _trees(
+            repo, tmp, env | {"GIT_INDEX_FILE": str(tmp / "index")}, meta, entries
+        )
+        changes = _changes(repo, revision, working, env=env)
+        if checkout:
+            _check_case(repo, working, env)
+            # Git can replace ignored paths, including a symlink in a parent directory.
+            for name, added in changes.items():
+                path = repo / name
+                if added and (os.path.lexists(path) or path.resolve() != path):
+                    raise ValueError("A restored file would overwrite a local path")
+                for parent in Path(name).parents:
+                    if os.path.lexists(repo / parent) and not (repo / parent).is_dir():
+                        raise ValueError("A restored file would overwrite its parent")
+            _git(repo, "read-tree", "-n", "-m", "-u", revision, working, env=env)
+    return meta, staged, working, files
 
 
 def _install(repo, base, head, staged, working):
@@ -335,13 +392,7 @@ def apply(
 ) -> dict:
     """Check a recovery against the exact launch branch, then fast-forward it."""
     repo = repo.resolve()
-    meta, entries = _read(archive)
-    if (
-        not OID.fullmatch(revision)
-        or revision != meta.get("base")
-        or _git(repo, "rev-parse", "HEAD").decode().strip() != revision
-        or _branch(repo) != meta.get("branch")
-    ):
+    if _git(repo, "rev-parse", "HEAD").decode().strip() != revision:
         raise ValueError("Recovery requires the original launch branch and commit")
     bare = _git(repo, "rev-parse", "--is-bare-repository").strip() == b"true"
     if bare and not dry_run:
@@ -350,7 +401,7 @@ def apply(
     if any(key.startswith(b"filter.") for key in config.splitlines()):
         raise ValueError("Restore in a clean checkout without local Git filters")
     if not bare:
-        _check_index(repo)
+        check_index(repo)
         if _git(
             repo,
             "status",
@@ -359,35 +410,13 @@ def apply(
             "--ignore-submodules=none",
         ):
             raise ValueError("Commit or stash your changes before restoring")
-    with tempfile.TemporaryDirectory() as directory:
-        tmp = Path(directory).resolve()
-        env = {}
-        if dry_run:
-            objects = tmp / "objects"
-            objects.mkdir()
-            original = _git(
-                repo, "rev-parse", "--path-format=absolute", "--git-path", "objects"
-            )
-            env["GIT_OBJECT_DIRECTORY"] = str(objects)
-            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(original.strip())
-        staged, working, files = _trees(
-            repo, tmp, env | {"GIT_INDEX_FILE": str(tmp / "index")}, meta, entries
-        )
-        changes = _changes(repo, revision, working, env=env)
-        if not bare:
-            # Git can replace ignored paths, including a symlink in a parent directory.
-            for name, added in changes.items():
-                path = repo / name
-                if added and (os.path.lexists(path) or path.resolve() != path):
-                    raise ValueError("A restored file would overwrite a local path")
-                for parent in Path(name).parents:
-                    if os.path.lexists(repo / parent) and not (repo / parent).is_dir():
-                        raise ValueError("A restored file would overwrite its parent")
-            _git(repo, "read-tree", "-n", "-m", "-u", revision, working, env=env)
-        if manifests is not None:
-            manifests.update(files)
-        if not dry_run:
-            _install(repo, revision, meta["head"], staged, working)
+    meta, staged, working, files = _replay(
+        repo, archive, revision, isolated=dry_run, checkout=not bare
+    )
+    if manifests is not None:
+        manifests.update(files)
+    if not dry_run:
+        _install(repo, revision, meta["head"], staged, working)
     return meta
 
 
