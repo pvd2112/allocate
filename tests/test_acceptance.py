@@ -76,9 +76,23 @@ class Acceptance(unittest.TestCase):
         with patch.object(
             subprocess, "Popen", side_effect=AssertionError("external command")
         ):
-            common = set(
-                "kind project_arg image_arg project image branch bare json gcp_project verbose nat region duration model plan".split()
-            )
+            common = {
+                "kind",
+                "project_arg",
+                "image_arg",
+                "project",
+                "image",
+                "branch",
+                "bare",
+                "json",
+                "gcp_project",
+                "verbose",
+                "nat",
+                "region",
+                "duration",
+                "model",
+                "plan",
+            }
             for kind, extra in (("cpu", {"machine"}), ("gpu", {"gpu", "flex_wait"})):
                 _, args = parse([kind])
                 self.assertEqual(set(vars(args)), common | extra)
