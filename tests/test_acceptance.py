@@ -13,9 +13,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from allocator import cloud, config, network, onboarding, preempt, worker
+from allocator import __version__, cloud, config, network, onboarding, preempt, worker
 
-CLI = Path(__file__).resolve().parents[1] / "bin/allocate"
+CLI = Path(__file__).resolve().parents[1] / "allocator/cli.py"
 
 
 class Acceptance(unittest.TestCase):
@@ -47,15 +47,25 @@ class Acceptance(unittest.TestCase):
         """The worker payload delivers the same self-contained CLI as the workstation."""
         with tarfile.open(worker.package(self.root)) as archive:
             archive.extractall(self.root / "worker", filter="data")
-        executable = self.root / "worker/bin/allocate"
-        self.assertTrue(os.access(executable, os.X_OK))
-        page = subprocess.check_output(
-            [sys.executable, "-IB", executable, "help"],
-            cwd=self.root,
-            env={"HOME": str(self.root), "PATH": ""},
-            text=True,
-        )
+        executable = self.root / "worker/allocator/cli.py"
+
+        def invoke(*args):
+            return subprocess.check_output(
+                [sys.executable, "-IB", executable, *args],
+                cwd=self.root,
+                env={"HOME": str(self.root), "PATH": ""},
+                text=True,
+            )
+
+        self.assertEqual(invoke("--version"), f"allocate {__version__}\n")
+        self.assertIn("--plan", invoke("help", "save"))
+        self.assertIn("--json", invoke("help", "status"))
+        page = invoke("help")
         for name in (
+            "init",
+            "doctor",
+            "spot",
+            "time",
             "cpu",
             "gpu",
             "status",
@@ -70,6 +80,27 @@ class Acceptance(unittest.TestCase):
             "nat",
         ):
             self.assertRegex(page, rf"(?m)^  {name}\s")
+
+    def test_exclude_unrelated_modules(self):
+        """A nested launch must only ship the declared Allocate runtime."""
+        installed = self.root / "site-packages"
+        with tarfile.open(worker.package(self.root)) as archive:
+            archive.extractall(installed, filter="data")
+        private = installed / "unrelated.py"
+        private.write_text("unrelated")
+        (installed / "allocator/other.py").write_text("unrelated")
+        with patch.object(worker, "ROOT", installed):
+            with tarfile.open(worker.package(self.root)) as archive:
+                self.assertEqual(archive.getnames(), worker.tools())
+                self.assertNotIn("unrelated.py", archive.getnames())
+                self.assertNotIn("allocator/other.py", archive.getnames())
+                self.assertNotIn("README.md", archive.getnames())
+            # A declared path cannot redirect the archive to another package.
+            resource = installed / "allocator/cloud.py"
+            resource.unlink()
+            resource.symlink_to(private)
+            with self.assertRaisesRegex(ValueError, "unsafe worker resource"):
+                worker.package(self.root)
 
     def test_reject_private(self):
         """Reject private launch flags and embedded credentials before authentication."""

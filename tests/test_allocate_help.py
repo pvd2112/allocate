@@ -12,10 +12,10 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from allocator import cloud, config, progress
+from allocator import __version__, cloud, config, progress
 from allocator.examples import EXAMPLES
 
-CLI = Path(__file__).resolve().parents[1] / "bin/allocate"
+CLI = Path(__file__).resolve().parents[1] / "allocator/cli.py"
 
 
 def commands(parser, path=()):
@@ -71,8 +71,17 @@ class AllocateHelpTests(unittest.TestCase):
             "doctor",
             "cpu --spot --duration 8h",
             "gpu --spot --duration 4h",
+            "save gpu --plan",
+            "release gpu",
+            "restore --list",
+            "cpu --restore",
+            "--version",
         ):
             self.assertIn("  allocate " + command, overview)
+
+    def test_version(self):
+        """Version lookup is available even before the first initialization."""
+        self.assertEqual(self.invoke("--version"), f"allocate {__version__}\n")
 
     def test_registered_commands_and_help_forms(self):
         """Every command, alias and public flag belongs in a runnable example."""
@@ -96,9 +105,13 @@ class AllocateHelpTests(unittest.TestCase):
                 names = {name for name, child in pages if child is parser}
                 covered = set()
                 shown = set()
-                for command, _ in examples:
+                for command, note in examples:
+                    self.assertTrue(note.strip(), f"Explain {command}")
                     self.assertIn("  allocate " + command, page)
                     words = shlex.split(command)
+                    if not path and not words[0].startswith("-"):
+                        # Command-specific flags cannot cover global options.
+                        continue
                     name = tuple(words[: len(path)])
                     if name in names:
                         covered.add(name)
@@ -126,9 +139,21 @@ class AllocateHelpTests(unittest.TestCase):
 
     def test_invalid_commands_and_regions(self):
         """Reject invalid commands and zone names before looking up credentials."""
-        self.assertIn(
-            "Supply a region", self.invoke("nat", "inspect", "us-west4-a", code=2)
-        )
+        for args in (
+            ["nat", "inspect", "us-west4-a"],
+            ["cpu", "--region", "us-west4-a"],
+            ["gpu", "--region", "us-west4-a"],
+            ["spot", "gpu", "--region", "us-west4-a", "--json"],
+            ["image", "build", ".", "--region", "us-west4-a", "--plan"],
+            ["image", "update", ".", "--region", "us-west4-a"],
+            ["image", "build", ".", "--region", "us"],
+        ):
+            with self.subTest(args=args):
+                self.assertIn("Supply a region", self.invoke(*args, code=2))
+        parse = runpy.run_path(str(CLI))["parse_cli"]
+        for region in ("us", "us-west4"):
+            _, args = parse(["spot", "gpu", "--region", region])
+            self.assertEqual(args.region, region)
         for name in ("launch-now", "bogus"):
             self.assertIn("Unknown command", self.invoke(name, code=2))
         self.assertIn(
@@ -152,12 +177,23 @@ class AllocateHelpTests(unittest.TestCase):
         self.assertNotIn("--flex", self.invoke("cpu", "help"))
         self.assertIn("--flex-wait", self.invoke("gpu", "help"))
 
+    def test_narrow_terminal_keeps_examples_copyable(self):
+        """A user can paste each displayed command into a 60-column shell."""
+        root, _ = runpy.run_path(str(CLI))["parse_cli"](["cpu"])
+        with patch.dict(os.environ, {"COLUMNS": "60"}):
+            for path, parser in commands(root):
+                with self.subTest(path=path):
+                    examples = parser.format_help().split("\nExamples\n", 1)[1]
+                    for line in examples.splitlines():
+                        self.assertLessEqual(len(line), 60, line)
+
     def test_plan_is_the_only_preview_flag(self):
         """Preview flags are consistent across setup and provisioning."""
         parse = runpy.run_path(str(CLI))["parse_cli"]
         for args in (
             ["init"],
             ["restore"],
+            ["save", "gpu"],
             ["cpu"],
             ["gpu", "--duration", "1h"],
             ["nat", "setup"],
@@ -169,6 +205,23 @@ class AllocateHelpTests(unittest.TestCase):
             self.assertFalse(parse(args)[1].plan)
             self.assertTrue(parse([*args, "--plan"])[1].plan)
             self.assertIn("--plan-only", self.invoke(*args, "--plan-only", code=2))
+
+    def test_reject_removed_options(self):
+        """Old preview flags and abbreviated spellings fail before account lookup."""
+        for args in (
+            ["save", "--dry-run"],
+            ["save", "gpu", "--dry-run"],
+            ["save", "--pla"],
+            ["cpu", "--plan-only"],
+            ["gpu", "--plan-only"],
+            ["status", "--js"],
+            ["time", "--js"],
+            ["cost", "--js"],
+        ):
+            with self.subTest(args=args):
+                self.assertIn(args[-1], self.invoke(*args, code=2))
+        for topic in ("save", "release"):
+            self.assertNotIn("--dry-run", self.invoke(topic, "--help"))
 
     def test_aliases_and_errors(self):
         """Expand help before command-specific validation."""

@@ -28,6 +28,8 @@ class Settings:
     cpu: dict = field(default_factory=dict)
     gpu: dict = field(default_factory=dict)
     github_account: str | None = None
+    # Retain the result of the same discovery pass when init considers saving it.
+    project_override: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self):
         for key, pattern in _RULES.items():
@@ -189,12 +191,16 @@ def resolve(*, gcp_project=None, repository=None, discover=True) -> Settings:
         values.update(local)
     if gcp_project is not None:
         _validate("gcp_project", gcp_project, _RULES["project"])
-        values["project"] = gcp_project
-    if discover and ("project" not in values or "account" not in values):
+    if discover and (
+        "account" not in values or not (gcp_project or values.get("project"))
+    ):
         core = _context()
         for key in ("project", "account"):
             if key not in values and core.get(key) not in (None, "", "(unset)"):
                 values[key] = core[key]
+    if gcp_project is not None:
+        values["project_override"] = gcp_project != values.get("project")
+        values["project"] = gcp_project
     return Settings(**values)
 
 

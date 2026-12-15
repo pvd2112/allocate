@@ -67,7 +67,7 @@ def _recovery(committed, source):
         "VIPER recovery",
         "warning",
         "viper.toml matches HEAD. Recovery upload and readback remain unverified.",
-        "Run allocate save --dry-run on the worker to preview, then allocate save to verify an upload.",
+        "Run allocate save --plan on the worker to preview, then allocate save to verify an upload.",
     )
 
 

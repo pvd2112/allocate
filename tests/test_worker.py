@@ -131,7 +131,9 @@ class WorkerCase(unittest.TestCase):
         self.assertEqual(nested.account, settings.service_account)
         self.assertEqual(nested.regions, settings.regions)
         self.assertEqual(nested.nat, "existing")
-        self.assertTrue((home / ".local/bin/allocate").is_file())
+        executable = home / ".local/bin/allocate"
+        self.assertEqual(executable.resolve(), home / "tools/allocate/allocator/cli.py")
+        self.assertTrue(os.access(executable, os.X_OK))
         return home, result
 
     def _recovery_client(self):
@@ -248,6 +250,13 @@ class GitWorker(WorkerCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((home / "tools/allocate/launch-project").read_text(), "\n")
         self.assertFalse((home / "projects").exists())
+        page = subprocess.check_output(
+            [home / ".local/bin/allocate", "help", "restore"],
+            cwd=home,
+            env=dict(os.environ, HOME=str(home)),
+            text=True,
+        )
+        self.assertIn("allocate restore --list", page)
 
     def test_preemption_and_manual_save_target_the_launch_commit(self):
         self.config.write_text('[viper_cloud]\nprovider="gcs"\nbucket="changed-bucket"')
@@ -465,7 +474,7 @@ class Workers(unittest.TestCase):
                 patch.object(worker, "package", side_effect=AssertionError),
                 redirect_stdout(io.StringIO()) as output,
             ):
-                launch = runpy.run_path(str(worker.ROOT / "bin/allocate"))["launch"]
+                launch = runpy.run_path(str(worker.ROOT / "allocator/cli.py"))["launch"]
                 if ranked:
                     launch(args, Mock(), None)
                     self.assertIn("us-east4-a", output.getvalue())

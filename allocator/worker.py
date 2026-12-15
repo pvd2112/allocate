@@ -247,23 +247,49 @@ def select_image(cloud, kind, choice, source=None):
     return image, details["revision"] if image and details else "", details
 
 
+# A worker can launch another worker. Keep the runtime explicit so neither
+# neighboring distributions nor extra files in the package travel to the VM.
+_MODULES = (
+    "__init__",
+    "capacity_advisor",
+    "cli",
+    "cloud",
+    "config",
+    "environment",
+    "examples",
+    "gcp_setup",
+    "git_access",
+    "iap",
+    "images",
+    "leases",
+    "lifecycle",
+    "metadata",
+    "network",
+    "onboarding",
+    "ownership",
+    "preempt",
+    "pricing",
+    "progress",
+    "project",
+    "receipt",
+    "recovery",
+    "restore",
+    "ssh_config",
+    "viper_setup",
+    "worker",
+)
+
+
 def tools():
-    """List the files needed to run Allocate on a worker, including nested launches."""
+    """Return the installed runtime resources, relative to the worker root."""
+    scripts = (*project.RECIPE, "sync_environment.sh", "worker.sh")
     return sorted(
-        {
-            "README.md",
-            "bin/allocate",
+        [
+            *(f"allocator/{name}.py" for name in _MODULES),
+            *(f"allocator/scripts/{name}" for name in scripts),
             "allocator/compute-skus.csv",
             "allocator/nat.yaml",
-            "ssh_config.py",
-            *project.RECIPE,
-            "sync_environment.sh",
-            "worker.sh",
-            *(
-                f"allocator/{module.name}"
-                for module in (ROOT / "allocator").glob("*.py")
-            ),
-        }
+        ]
     )
 
 
@@ -272,7 +298,10 @@ def package(directory, source=None):
     output = directory / "worker.tar"
     with tarfile.open(output, "w") as archive:
         for name in tools():
-            archive.add(ROOT / name, arcname=name, recursive=False)
+            path = ROOT / name
+            if path.resolve() != path or not path.is_file():
+                raise ValueError(f"Missing or unsafe worker resource: {name}")
+            archive.add(path, arcname=name, recursive=False)
         if source:
             archive.add(source.bundle, arcname="source.bundle", recursive=False)
             if source.recovery is not None:
@@ -300,7 +329,8 @@ def install(host, archive, source, *, cloud, seed, match, verbose=False):
         f'set -eu; test "$(hostname -s)" = {shlex.quote(vm["name"])}; '
         'umask 077; mkdir -p "$HOME/tools"; mkdir "$HOME/tools/allocate"; '
         'cd "$HOME/tools/allocate"; tar -xf -; '
-        f"ALLOCATE_VERBOSE={int(verbose)} bash worker.sh " + shlex.join(args)
+        f"ALLOCATE_VERBOSE={int(verbose)} bash allocator/scripts/worker.sh "
+        + shlex.join(args)
     )
     progress.stage(
         "Installing worker tools and project" if source else "Installing worker tools"

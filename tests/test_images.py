@@ -10,7 +10,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from allocator import images, project, worker
+from allocator import cli, images, project, worker
 
 BASE = {"id": "42"}
 FILES = {
@@ -171,7 +171,7 @@ class Images(unittest.TestCase):
     @staticmethod
     def parse(*args):
         parser = argparse.ArgumentParser()
-        images.parser(parser)
+        images.parser(parser, region_name=cli.region_name)
         return parser.parse_args(args)
 
     def test_non_python_project_can_be_inspected_but_cannot_build_a_seed(self):

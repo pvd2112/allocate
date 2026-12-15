@@ -295,7 +295,7 @@ class SetupTests(unittest.TestCase):
         ) as git:
             rows = self.check_rows(viper_setup.inspect(self.repo, self.cloud))
             self.assertIn("matches HEAD", rows["VIPER recovery"]["detail"])
-            self.assertIn("allocate save --dry-run", rows["VIPER recovery"]["fix"])
+            self.assertIn("allocate save --plan", rows["VIPER recovery"]["fix"])
             self.assertEqual(git.call_args.kwargs["env"]["GIT_ALLOW_PROTOCOL"], "")
             self.assertIn("--no-replace-objects", git.call_args.args[0])
             self.path.write_text(CONFIG.replace("nested/artifacts", "updated"))

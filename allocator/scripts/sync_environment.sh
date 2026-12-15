@@ -23,4 +23,4 @@ if [[ $match != exact ]] || ! UV_OFFLINE=1 install_locked "$@"; then
     fi
     install_locked "$@" || { status=$?; cat "$log" >&2; exit "$status"; }
 fi
-python3 -IB "$(dirname "$0")/allocator/environment.py" --python
+python3 -IB "$(dirname "$0")/../environment.py" --python

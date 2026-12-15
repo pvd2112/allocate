@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from allocator import iap, network
 
-CLI = Path(__file__).resolve().parents[1] / "bin/allocate"
+CLI = Path(__file__).resolve().parents[1] / "allocator/cli.py"
 PROJECT = "research-lab"
 WORKER = f"training@{PROJECT}.iam.gserviceaccount.com"
 GRANT = {

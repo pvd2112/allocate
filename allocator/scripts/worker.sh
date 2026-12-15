@@ -3,14 +3,15 @@
 set -euo pipefail
 umask 077
 infra=$PWD
+scripts=$infra/allocator/scripts
 trap 'rm -f -- "$infra/source.bundle" "$infra/recovery.tar.gz"' EXIT
 settings=$1 model=$2 seed=$3
 shift 3
 project=${1:-}
 mkdir -p "$HOME/.local/bin" "$HOME/.config/allocate"
 printf '%s\n' "$settings" > "$HOME/.config/allocate/config.toml"
-chmod 700 bin/allocate
-ln -s "$infra/bin/allocate" "$HOME/.local/bin/allocate"
+chmod 700 "$infra/allocator/cli.py"
+ln -s "$infra/allocator/cli.py" "$HOME/.local/bin/allocate"
 cat >> "$HOME/.bashrc" <<'PATHS'
 
 # Allocate and project tools for interactive shells and remote editors.
@@ -52,7 +53,7 @@ UNIT
 fi
 if [[ $seed == 1 ]]; then
     test -d /opt/allocate-seed
-    bash claim_image.sh
+    bash "$scripts/claim_image.sh"
 fi
 if [[ -z $project ]]; then exit 0; fi
 
@@ -86,9 +87,9 @@ printf '%s\n' "$branch" > "$infra/launch-branch"
 printf '%s\n' "$revision" > "$infra/launch-revision"
 if [[ -f uv.lock && -f pyproject.toml ]]; then
     if ! command -v uv >/dev/null; then
-        bash "$infra/install_uv.sh" "$HOME/.local/bin/uv"
+        bash "$scripts/install_uv.sh" "$HOME/.local/bin/uv"
     fi
-    bash "$infra/sync_environment.sh" "$match" uv sync --locked
+    bash "$scripts/sync_environment.sh" "$match" uv sync --locked
 else
     python3 -IB "$infra/allocator/environment.py"
 fi

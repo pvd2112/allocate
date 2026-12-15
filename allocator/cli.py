@@ -14,9 +14,12 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+# A worker runs this file directly from an unpacked runtime.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from allocator import (
+    __version__,
     config,
     iap,
     images,
@@ -30,7 +33,7 @@ from allocator import (
 )
 from allocator.capacity_advisor import Request, plan
 from allocator.cloud import Cloud
-from allocator.examples import AllocateParser
+from allocator.examples import AllocateParser, help_rows
 from allocator.leases import IMAGES, admit, path_for, release
 
 
@@ -123,6 +126,7 @@ def parse_cli(argv):
         add_help=False,
     )
     cli.add_argument("-h", "--help", action="help", help=argparse.SUPPRESS)
+    cli.add_argument("--version", action="version", version=f"allocate {__version__}")
     sub = cli.add_subparsers(
         prog=cli.prog,
         dest="kind",
@@ -182,7 +186,9 @@ def parse_cli(argv):
                 action="store_true",
                 help="Use available settings and skip prompts",
             )
-    images.parser(command("image", help="Manage verified CPU images"))
+    images.parser(
+        command("image", help="Manage verified CPU images"), region_name=region_name
+    )
     nat = command("nat", help="Inspect worker gateways and automatic cleanup")
     actions = nat.add_subparsers(dest="action", metavar="COMMAND", required=True)
     for action, help_text in (
@@ -332,6 +338,7 @@ def parse_cli(argv):
     )
     p.add_argument(
         "--region",
+        type=lambda value: value if value == "us" else region_name(value),
         help="One region or us. Defaults to US for CPU and East Asia for GPU",
     )
     p.add_argument(
@@ -371,11 +378,15 @@ def parse_cli(argv):
         )
         if action == "save":
             p.add_argument(
-                "--dry-run",
+                "--plan",
                 action="store_true",
                 help="Preview changes without uploading or retrying publications",
             )
             p.add_argument("--instance-id", help=argparse.SUPPRESS)
+        else:
+            p.add_argument(
+                "--json", action="store_true", help="Print one JSON array of workers"
+            )
         if action == "cost":
             p.add_argument(
                 "--duration",
@@ -449,15 +460,17 @@ def parse_cli(argv):
     lines = []
     for heading, names in sections:
         lines.append(heading)
-        lines.extend(f"  {name:<15} {summaries[name]}" for name in names)
+        lines.extend(help_rows([(name, summaries[name]) for name in names], column=18))
         lines.append("")
+    lines.append("Help")
     lines.extend(
-        [
-            "Help",
-            "  allocate help COMMAND         Show options and examples",
-            "  allocate help cost            Explore cost windows and targets",
-            "  allocate help image inspect   Get help for a nested command",
-        ]
+        help_rows(
+            [
+                ("allocate help COMMAND", "Show options and examples"),
+                ("allocate help cost", "Explore cost windows and targets"),
+                ("allocate help image inspect", "Get help for a nested command"),
+            ]
+        )
     )
     cli.epilog = "\n".join(lines)
 
@@ -513,7 +526,7 @@ def dispatch(cli, args):
             cli.error("Cannot combine a local instance ID with remote targets")
         if args.instance_id or (not args.targets and lifecycle.local_name()):
             return lifecycle.save(
-                args.targets, dry_run=args.dry_run, instance_id=args.instance_id
+                args.targets, dry_run=args.plan, instance_id=args.instance_id
             )
     if (
         args.kind in ("start", "stop", "release")
@@ -586,13 +599,13 @@ def dispatch(cli, args):
     if args.kind == "restore":
         return restore.run(cloud, repo, args)
     if args.kind == "save":
-        return lifecycle.save(args.targets, dry_run=args.dry_run, cloud=cloud)
-    if args.kind == "status":
-        return lifecycle.status(cloud, args.targets)
-    if args.kind == "time":
-        return lifecycle.time_left(cloud, args.targets)
-    if args.kind == "cost":
-        return lifecycle.cost(cloud, args.targets, args.duration)
+        return lifecycle.save(args.targets, dry_run=args.plan, cloud=cloud)
+    if args.kind in ("status", "time", "cost"):
+        options = {"as_json": True} if args.json else {}
+        if args.kind == "cost":
+            return lifecycle.cost(cloud, args.targets, args.duration, **options)
+        report = lifecycle.status if args.kind == "status" else lifecycle.time_left
+        return report(cloud, args.targets, **options)
     if args.kind == "ssh":
         return lifecycle.refresh(cloud, args.target, args.name)
     if args.kind in ("start", "stop", "release"):
@@ -602,12 +615,6 @@ def dispatch(cli, args):
     if args.kind == "spot":
         from allocator.pricing import compare, table
 
-        if (
-            args.region
-            and args.region != "us"
-            and not re.fullmatch("[a-z]+-[a-z]+[0-9]+", args.region)
-        ):
-            cli.error("Supply us or a region such as us-west4")
         report = compare(cloud, args.resource, args.region, args.refresh)
         print(json.dumps(report, indent=2) if args.json else table(report))
         if "pricing_error" in report:
@@ -796,10 +803,18 @@ def setup_lease(cloud, req, report):
             signal.signal(sig, handler)
 
 
-if __name__ == "__main__":
+def entrypoint():
+    """Run the same command from the installed launcher or worker."""
     try:
         result = main()
         if isinstance(result, int) and result:
             sys.exit(result)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        if "--json" in sys.argv[1:]:
+            print(json.dumps({"error": str(error)}))
+            sys.exit(1)
         sys.exit(str(error))
+
+
+if __name__ == "__main__":
+    entrypoint()

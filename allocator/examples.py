@@ -7,26 +7,22 @@ from textwrap import fill
 # Keep the command separate from the explanation so it can be copied on its own.
 EXAMPLES = {
     "": [
-        ("init", "Set up the current repository"),
-        ("doctor", "Check whether this checkout is ready"),
-        ("cpu --spot --duration 8h", "Launch a Spot CPU from this checkout"),
-        ("cpu --bare", "Launch a CPU without a checkout"),
-        ("image inspect .", "Explain the CPU image choice"),
-        ("spot gpu", "Compare L4 prices and availability"),
-        ("gpu --duration 4h --plan", "Preview GPU placement and networking"),
-        ("gpu --spot --duration 4h", "Launch a Spot L4 for up to four hours"),
-        ("status", "Find VM names and local leases"),
-        ("ssh gpu", "Refresh the GPU alias on this computer"),
-        ("time gpu", "Check the remaining GPU runtime"),
-        ("cost --duration 2h", "Check costs over the last two hours"),
-        ("save gpu --dry-run", "Preview what a save would include"),
-        ("release gpu", "Save, then delete the VM and boot disk"),
+        ("init", "Set up this Git checkout"),
+        ("doctor", "Check access and project settings"),
+        ("cpu --spot --duration 8h", "Start a CPU, then connect with ssh cpu"),
+        ("gpu --duration 4h --plan", "Check GPU placement before launch"),
+        ("gpu --spot --duration 4h", "Start a GPU, then connect with ssh gpu"),
+        ("status", "Find your workers and remaining time"),
+        ("cost gpu --duration 2h", "Check the last two hours of GPU costs"),
+        ("save gpu --plan", "Check what a save would include"),
+        ("release gpu", "Save work and delete the GPU and disk"),
+        ("release cpu", "Save work and delete the CPU and disk"),
         ("restore --list", "Find saves for this branch"),
-        ("cpu --restore", "Resume saved work on a new CPU"),
-        ("nat inspect us-east4", "Check gateway cleanup in us-east4"),
+        ("cpu --restore", "Resume the latest compatible save"),
+        ("--version", "Show the installed version"),
     ],
     "init": [
-        ("init", "Use the active gcloud project"),
+        ("init", "Use your current checkout and gcloud settings"),
         ("init --plan", "Preview the proposed changes"),
         ("init --gcp-project research-lab", "Choose a Google Cloud project"),
         ("init --admin --plan", "Preview shared infrastructure"),
@@ -47,19 +43,22 @@ EXAMPLES = {
         ("doctor --json", "Read all checks as JSON"),
     ],
     "cpu": [
-        ("cpu", "Use the current Git checkout or start bare outside Git"),
+        ("cpu", "Launch from this checkout or start bare outside Git"),
+        ("cpu --bare", "Skip the checkout even inside a repository"),
         ("cpu --restore", "Resume the latest compatible save on a new CPU"),
         (
             "cpu . --restore SAVE_ID --plan",
             "Preview a specific save from allocate restore --list",
         ),
         ("cpu --plan", "Preview placement and the CPU image choice"),
+        ("cpu --spot --duration 8h", "Launch for up to eight hours"),
+        ("cpu --json", "Launch and print the worker receipt as JSON"),
         (
-            "cpu --machine e2-standard-8 --spot --duration 8h",
+            "cpu --machine e2-standard-8 --spot",
             "Run a Spot VM with eight vCPUs",
         ),
         (
-            "cpu --project . --branch main --duration 2h",
+            "cpu --project . --branch main",
             "Launch the committed main branch",
         ),
         ("cpu --bare --image ubuntu --standard", "Start a clean Ubuntu CPU"),
@@ -68,18 +67,20 @@ EXAMPLES = {
             "cpu --gcp-project research-lab --plan",
             "Preview a different Google Cloud project",
         ),
+        ("cpu --region us-west4 --plan", "Preview CPU placement in us-west4"),
         (
-            "cpu --region us-west4 --nat existing --plan --json",
-            "Get a JSON plan requiring existing NAT",
+            "cpu --nat existing --plan --json",
+            "Check for existing NAT and print the plan as JSON",
         ),
     ],
     "gpu": [
         ("gpu --duration 4h --plan", "Preview GPU placement without launching"),
         ("gpu --spot --duration 4h", "Launch a Spot L4 from this checkout"),
         ("gpu --restore --duration 4h", "Resume saved work on a new GPU"),
+        ("gpu --duration 1h --json", "Launch and print the GPU receipt as JSON"),
         (
-            "gpu --project . --branch main --spot --duration 2h",
-            "Use the committed main branch on Spot",
+            "gpu --project . --branch main --duration 2h",
+            "Launch the committed main branch",
         ),
         (
             "gpu --bare --gpu l4 --image cuda --duration 1h",
@@ -91,7 +92,7 @@ EXAMPLES = {
         ),
         ("gpu --duration 2h --region asia-east1", "Limit placement to Taiwan"),
         (
-            "gpu --duration 1h --gcp-project research-lab --plan",
+            "gpu --duration 1h --gcp-project model-lab --plan",
             "Preview a different Google Cloud project",
         ),
         (
@@ -113,11 +114,13 @@ EXAMPLES = {
         ("status", "List VMs, zones and local leases"),
         ("status cpu", "List CPU workers only"),
         ("status VM_NAME", "Look up a specific VM by full name"),
+        ("status --json", "Read the worker inventory as JSON"),
     ],
     "time": [
         ("time", "Check remaining runtime on all workers"),
         ("time gpu", "Check the GPU deadline or paused budget"),
         ("time cpu gpu", "Compare both runtime limits"),
+        ("time VM_NAME --json", "Read one worker’s remaining time as JSON"),
     ],
     "cost": [
         ("cost", "Show costs for each current session"),
@@ -126,6 +129,7 @@ EXAMPLES = {
         ("cost cpu gpu --duration 2h", "Compare workers over the same window"),
         ("cost --duration 1d", "Look back a day across restarts"),
         ("cost VM_NAME", "Use a full name from allocate status"),
+        ("cost gpu --duration 2h --json", "Read two hours of GPU costs as JSON"),
     ],
     "ssh": [
         ("ssh gpu", "Refresh the alias before running ssh gpu"),
@@ -133,8 +137,9 @@ EXAMPLES = {
         ("ssh gpu VM_NAME", "Choose one GPU from allocate status"),
     ],
     "save": [
-        ("save --dry-run", "Preview the default save without uploading"),
-        ("save gpu --dry-run", "Preview a GPU save without uploading"),
+        ("save", "Save this worker or all running workers from the launch computer"),
+        ("save --plan", "Check what would be saved without uploading"),
+        ("save gpu --plan", "Preview a GPU save"),
         ("save gpu", "Save the GPU project and keep it running"),
         ("save cpu gpu", "Save both worker types"),
     ],
@@ -143,11 +148,12 @@ EXAMPLES = {
         ("restore --plan", "Check the latest compatible save"),
         ("restore", "Resume work in this checkout"),
         ("restore SAVE_ID", "Choose a save from allocate restore --list"),
+        ("restore --list --json", "Read save IDs and revisions as JSON"),
         (
-            "restore --list --gcp-project research-lab --json",
-            "Read another project's saves as JSON",
+            "restore --gcp-project research-lab --plan",
+            "Check a save in another project",
         ),
-        ("cpu --restore", "Resume on a new CPU and leave this checkout alone"),
+        ("cpu --restore", "Resume on a new CPU and keep this checkout unchanged"),
         ("gpu --restore SAVE_ID --duration 4h", "Use a specific save on a new GPU"),
     ],
     "stop": [
@@ -159,7 +165,7 @@ EXAMPLES = {
         ("start VM_NAME", "Restart a specific stopped worker"),
     ],
     "release": [
-        ("save gpu --dry-run", "Preview the save before release"),
+        ("save gpu --plan", "Preview the save before release"),
         ("release gpu", "Save, then delete the GPU and boot disk"),
         ("release VM_NAME", "Release one worker by full name"),
         ("release VM_NAME --no-save", "Delete without saving local work"),
@@ -178,6 +184,7 @@ EXAMPLES = {
     "image inspect": [
         ("image inspect .", "Check compatibility with this checkout"),
         ("image inspect . --branch main", "Compare against committed main"),
+        ("image inspect . --json", "Read the image choice for this checkout as JSON"),
         (
             "image inspect IMAGE_NAME --json",
             "Get metadata by name from allocate image list",
@@ -217,7 +224,7 @@ EXAMPLES = {
     "nat setup": [
         ("nat setup --plan", "Check whether automatic cleanup is ready"),
         ("nat setup --plan --json", "Read the workflow and proposed action as JSON"),
-        ("nat setup", "Deploy the cleanup workflow for this project"),
+        ("nat setup", "Install automatic cleanup once as an administrator"),
     ],
 }
 
@@ -232,22 +239,21 @@ class AllocateParser(argparse.ArgumentParser):
         rows = EXAMPLES.get(topic, ())
         if not rows:
             return page
-        width = max(32, shutil.get_terminal_size().columns - 2)
-        commands = [("  allocate " + cmd, note) for cmd, note in rows]
-        column = max(len(cmd) for cmd, _ in commands) + 2
-        lines = ["Examples"]
-        for cmd, note in commands:
-            if width - column < 28:
-                lines.append(cmd)
-                prefix = "      "
-            else:
-                prefix = cmd.ljust(column)
-            lines.append(
-                fill(
-                    note,
-                    width,
-                    initial_indent=prefix,
-                    subsequent_indent=" " * len(prefix),
-                )
-            )
-        return page + "\n" + "\n".join(lines) + "\n"
+        commands = [("allocate " + cmd, note) for cmd, note in rows]
+        return page + "\nExamples\n" + "\n".join(help_rows(commands)) + "\n"
+
+
+def help_rows(rows, *, column=0):
+    """Align descriptions or put them below the command in narrow terminals."""
+    width = max(32, shutil.get_terminal_size().columns - 2)
+    column = column or max(len(cmd) for cmd, _ in rows) + 4
+    for command, note in rows:
+        prefix = "  " + command
+        if width - column < 28:
+            yield prefix
+            prefix = "      "
+        else:
+            prefix = prefix.ljust(column)
+        yield fill(
+            note, width, initial_indent=prefix, subsequent_indent=" " * len(prefix)
+        )

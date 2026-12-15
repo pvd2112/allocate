@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import math
 import re
 import socket
 import subprocess
@@ -9,14 +10,13 @@ import sys
 import time
 import uuid
 
-from ssh_config import PREFIX as WORKLOAD
-from ssh_config import role, sync
-
 from . import leases, network, progress
 from .cloud import Cloud, error_message
 from .leases import deadline, timestamp
 from .ownership import owner_id, owns
 from .project import connection, ssh_route
+from .ssh_config import PREFIX as WORKLOAD
+from .ssh_config import role, sync
 
 ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
@@ -97,6 +97,8 @@ def local(cloud, vm):
     if not path.is_file():
         return {}
     rec = json.loads(path.read_text())
+    if not isinstance(rec, dict):
+        raise TypeError("Invalid local lease")
     if (
         rec.get("project") == cloud.project
         and rec.get("owner") == owner
@@ -112,25 +114,50 @@ def local(cloud, vm):
     return {}
 
 
-def reported_time(vm, record):
-    """Keep other workers visible if a schedule lacks timestamps."""
-    try:
-        return remaining(vm, record)
-    except (KeyError, TypeError, ValueError):
-        return None
+def _worker(target, vm):
+    """Expose only the fields shared by status, time and cost."""
+    schedule = vm.get("scheduling")
+    model = schedule.get("provisioningModel") if isinstance(schedule, dict) else None
+    state = vm.get("status")
+    row = {
+        "target": target,
+        "name": vm["name"],
+        "zone": vm["zone"],
+        "state": "STOPPED" if state == "TERMINATED" else state,
+        "model": model,
+    }
+    if not isinstance(state, str) or not state:
+        row.update(state=None, error="Missing VM state.")
+    if not isinstance(model, str) or not model:
+        row["model"] = None
+        # A pending request can still be waiting for its first schedule.
+        if state in ("RUNNING", "TERMINATED"):
+            row["error"] = "Missing provisioning model."
+    return row
 
 
-def time_detail(cloud, vm, model):
-    """Describe the live or paused runtime for a worker."""
-    state = vm["status"]
+def _finish(rows, as_json):
+    """Keep successful rows even when another worker could not be reported."""
+    errors = [(label, row["error"]) for label, row in rows if "error" in row]
+    if as_json:
+        print(json.dumps([row for _, row in rows], allow_nan=False))
+    else:
+        for label, detail in errors:
+            print(f"{label}  {detail}", file=sys.stderr)
+    return int(bool(errors))
+
+
+def time_detail(row):
+    """Describe the live or paused runtime using the same values as JSON."""
+    state, model, seconds = row["state"], row["model"], row["remaining_seconds"]
+    if not state:
+        return "state unavailable"
     if state == "PENDING" and model == "FLEX_START":
         return "queued"
-    if state not in ("RUNNING", "TERMINATED"):
-        return state.lower()
-    stopped = state == "TERMINATED"
-    seconds = reported_time(vm, local(cloud, vm) if stopped else {})
-    if stopped:
+    if state == "STOPPED":
         return "stopped" if seconds is None else f"paused, {clock(seconds)} left"
+    if state != "RUNNING":
+        return state.lower()
     if seconds is None:
         return "time unavailable"
     if not seconds:
@@ -138,7 +165,7 @@ def time_detail(cloud, vm, model):
     return f"up to {clock(seconds)}" if model == "SPOT" else f"{clock(seconds)} left"
 
 
-def report_rows(cloud, targets):
+def report_rows(cloud, targets, *, as_json=False):
     """Expand read-only filters in one pass. Keep ownership actions single-VM."""
     rows = inventory(cloud)
     matches = {}
@@ -151,7 +178,7 @@ def report_rows(cloud, targets):
     missing = set(targets) - found
     if missing:
         raise ValueError("No matching VM for " + ", ".join(sorted(missing)))
-    if not matches:
+    if not matches and not as_json:
         print("No allocated VMs.")
     result = []
     for target, machines in matches.items():
@@ -161,33 +188,60 @@ def report_rows(cloud, targets):
     return result
 
 
-def time_left(cloud, targets):
+def _runtime(cloud, targets, *, as_json, show_local):
+    rows = []
+    for target, label, vm in report_rows(cloud, targets, as_json=as_json):
+        row = _worker(target, vm)
+        row["remaining_seconds"] = None
+        rows.append((label, row))
+        if "error" in row:
+            continue
+        resources = vm.get("resourceStatus", {})
+        if not isinstance(resources, dict) or not isinstance(
+            resources.get("scheduling", {}), dict
+        ):
+            row["error"] = "Invalid worker schedule."
+            continue
+        try:
+            rec = local(cloud, vm) if show_local or row["state"] == "STOPPED" else {}
+            if show_local:
+                row["local"] = bool(rec)
+            seconds = remaining(vm, rec)
+            if type(seconds) is int and seconds >= 0:
+                row["remaining_seconds"] = seconds
+        except (KeyError, OSError, TypeError, ValueError):
+            row["error"] = "Cannot read the runtime limit or local lease."
+        if row["state"] in ("RUNNING", "STOPPED") and row["remaining_seconds"] is None:
+            row.setdefault("error", "Time unavailable. Check the launch computer.")
+    return rows
+
+
+def time_left(cloud, targets, *, as_json=False):
     """Print remaining runtime for each selected worker."""
-    for _, label, vm in report_rows(cloud, targets):
-        model = vm.get("scheduling", {}).get("provisioningModel", "UNKNOWN")
-        print(
-            f"{label}  {model.replace('_', '-').capitalize()} · {time_detail(cloud, vm, model)}"
-        )
+    rows = _runtime(cloud, targets, as_json=as_json, show_local=False)
+    if not as_json:
+        for label, row in rows:
+            model = (row["model"] or "—").replace("_", "-").capitalize()
+            print(f"{label}  {model} · {time_detail(row)}")
+    return _finish(rows, as_json)
 
 
-def status(cloud, targets):
+def status(cloud, targets, *, as_json=False):
     """Show current VM state and whether a matching local lease exists."""
-    rows = report_rows(cloud, targets)
-    if not rows:
-        return
-    print(
-        "TARGET  STATE        MODEL       TIME LEFT  ZONE                   LOCAL  VM"
-    )
-    for target, _, vm in rows:
-        rec = local(cloud, vm)
-        state = "STOPPED" if vm["status"] == "TERMINATED" else vm["status"]
-        model = vm["scheduling"]["provisioningModel"]
+    rows = _runtime(cloud, targets, as_json=as_json, show_local=True)
+    if rows and not as_json:
         print(
-            f"{target:7} {state:12} {model:11} {clock(reported_time(vm, rec)):10} "
-            f"{vm['zone']:22} {'yes' if rec else 'no':6} {vm['name']}"
+            "TARGET  STATE        MODEL       TIME LEFT  ZONE                   LOCAL  VM"
         )
-    if any(vm["status"] == "TERMINATED" for _, _, vm in rows):
-        print("Stopped VMs retain their disks. Release them when finished.")
+        for _, row in rows:
+            local_lease = "—" if "local" not in row else "yes" if row["local"] else "no"
+            print(
+                f"{row['target']:7} {row['state'] or '—':12} {row['model'] or '—':11} {clock(row['remaining_seconds']):10} "
+                f"{row['zone']:22} {local_lease:6} {row['name']}"
+            )
+        if any(row["state"] == "STOPPED" for _, row in rows):
+            print("Stopped VMs retain their disks. Release them when finished.")
+    return _finish(rows, as_json)
 
 
 def select(cloud, short, name=None, *, rows=None, missing_ok=False):
@@ -215,7 +269,10 @@ def usage(vm, rec, duration, now):
     created = timestamp(vm["creationTimestamp"])
     started = timestamp(vm["lastStartTimestamp"])
     stopped = timestamp(vm["lastStopTimestamp"]) if vm.get("lastStopTimestamp") else 0
-    runs = {int(k): v for k, v in rec.get("runs", {}).items()}
+    history = rec.get("runs", {})
+    if not isinstance(history, dict):
+        raise TypeError("Invalid local runtime history")
+    runs = {int(k): v for k, v in history.items()}
     # After a second stop the API exposes only the latest boot and stop.
     unknown_history = not rec and vm["status"] == "TERMINATED"
     resumed = unknown_history or any(k < started for k in runs) or 0 < stopped < started
@@ -242,57 +299,88 @@ def usage(vm, rec, duration, now):
     return max(0, now - since), seconds
 
 
-def cost(cloud, targets, duration):
+def _boot_size(vm):
+    """A partial Compute response can omit the boot disk or its size."""
+    disks = vm.get("disks")
+    if isinstance(disks, list):
+        for disk in disks:
+            if isinstance(disk, dict) and disk.get("boot"):
+                size = str(disk.get("diskSizeGb"))
+                return int(size) if size.isdecimal() else None
+    return None
+
+
+def cost(cloud, targets, duration, *, as_json=False):
     """Print compute and boot disk charges within the requested window."""
     from .pricing import price_list
 
-    rows = report_rows(cloud, targets)
-    if not rows:
-        return
+    workers = report_rows(cloud, targets, as_json=as_json)
     now = int(time.time())
-
-    def price_key(vm):
-        if vm["status"] not in ("RUNNING", "TERMINATED") or not vm.get(
-            "lastStartTimestamp"
-        ):
-            return None
-        machine = vm["machineType"].rsplit("/", 1)[-1]
-        region = vm["zone"].rsplit("-", 1)[0]
-        model = vm["scheduling"]["provisioningModel"].lower()
-        return machine, region, "standard" if model == "flex_start" else model
-
-    workers = [(label, vm, price_key(vm)) for _, label, vm in rows]
-    timings = {}
-    for label, vm, key in workers:
-        if key:
-            try:
-                timings[label] = usage(vm, local(cloud, vm), duration, now)
-            except ValueError as error:
-                raise ValueError(f"{label}  {error}") from error
-    progress.stage("Looking up compute and disk prices")
-    needed = {key for _, _, key in workers if key}
-    rates = price_list(cloud, False, needed=needed)["prices"] if needed else {}
-    for label, vm, key in workers:
-        name = vm["name"]
-        if not key:
-            print(f"{label}  {vm['status']}  cost unavailable")
+    rows, pending = [], []
+    for target, label, vm in workers:
+        row = _worker(target, vm)
+        rows.append((label, row))
+        row["cost_usd"] = None
+        if "error" in row or row["state"] not in ("RUNNING", "STOPPED"):
             continue
-        machine, region, model = key
-        proxy = vm["scheduling"]["provisioningModel"].lower() == "flex_start"
-        hourly = rates.get(machine, {}).get(region, {}).get(model)
-        monthly = rates["pd-balanced"].get(region)
-        size = next((int(d["diskSizeGb"]) for d in vm["disks"] if d.get("boot")), None)
-        if not (hourly and monthly and size):
-            raise ValueError(
-                f"Incomplete rates or boot disk size for {name} in {region}."
-            )
-        elapsed, compute = timings[label]
-        usd = (hourly * compute + monthly * size * elapsed / 730) / 3600
-        amount = "<$0.0001" if 0 < usd < 0.0001 else f"~${usd:.4f}"
-        print(
-            f"{label}  {clock(elapsed)}  {amount}"
-            + (" (Standard rate)" if proxy else "")
-        )
+        if not vm.get("creationTimestamp") or not vm.get("lastStartTimestamp"):
+            row["error"] = "Missing creation or start time."
+            continue
+        try:
+            elapsed, compute = usage(vm, local(cloud, vm), duration, now)
+        except (KeyError, OSError, TypeError, ValueError):
+            row["error"] = "Runtime unavailable. Check cost on the launch computer."
+            continue
+        row.update(elapsed_seconds=elapsed, billable_seconds=compute)
+        machine = vm.get("machineType")
+        if not isinstance(machine, str) or not machine or machine.endswith("/"):
+            row["error"] = "Missing machine type."
+            continue
+        machine = machine.rsplit("/", 1)[-1]
+        region = row["zone"].rsplit("-", 1)[0]
+        model = "standard" if row["model"] == "FLEX_START" else row["model"].lower()
+        if model not in ("standard", "spot"):
+            row["error"] = "Unsupported provisioning model."
+            continue
+        size = _boot_size(vm)
+        if not size:
+            row["error"] = "Missing boot disk size."
+            continue
+        row["rate_model"] = model
+        pending.append((row, (machine, region, model), size))
+
+    if pending:
+        progress.stage("Looking up compute and disk prices")
+        needed = {key for _, key, _ in pending}
+        rates = price_list(cloud, False, needed=needed)["prices"]
+        for row, (machine, region, model), size in pending:
+            hourly = rates.get(machine, {}).get(region, {}).get(model)
+            monthly = rates.get("pd-balanced", {}).get(region)
+            if not all(
+                isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0
+                for rate in (hourly, monthly)
+            ):
+                row["error"] = f"Incomplete compute or disk prices in {region}."
+                continue
+            row["cost_usd"] = (
+                hourly * row["billable_seconds"]
+                + monthly * size * row["elapsed_seconds"] / 730
+            ) / 3600
+
+    if not as_json:
+        for label, row in rows:
+            usd = row["cost_usd"]
+            if "error" in row:
+                continue
+            if usd is None:
+                print(f"{label}  {row['state']}  cost unavailable")
+            else:
+                amount = "<$0.0001" if 0 < usd < 0.0001 else f"~${usd:.4f}"
+                print(
+                    f"{label}  {clock(row['elapsed_seconds'])}  {amount}"
+                    + (" (Standard rate)" if row["model"] == "FLEX_START" else "")
+                )
+    return _finish(rows, as_json)
 
 
 def connect(cloud, vm, *, announce=True, ready=False):
@@ -510,7 +598,7 @@ def save_one(cloud, vm, *, dry_run=False):
     command = (
         f'test "$(hostname -s)" = {name} && '
         f'exec "$HOME/.local/bin/allocate" save --instance-id {ident}'
-        + (" --dry-run" if dry_run else "")
+        + (" --plan" if dry_run else "")
     )
     result = subprocess.run(
         [*ssh, "--verbosity=error", "--command=" + command, *flags],

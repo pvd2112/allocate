@@ -14,7 +14,7 @@ from unittest.mock import patch
 from allocator import config, gcp_setup, iap, network, onboarding, viper_setup
 from allocator.cloud import ApiError
 
-CLI = Path(__file__).resolve().parents[1] / "bin/allocate"
+CLI = Path(__file__).resolve().parents[1] / "allocator/cli.py"
 
 
 class Onboarding(unittest.TestCase):

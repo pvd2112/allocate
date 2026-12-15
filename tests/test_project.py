@@ -163,7 +163,7 @@ class ProjectTests(unittest.TestCase):
                     p.runtime_key(SOURCE, files),
                     p.runtime_key(SOURCE, {**files, script: b"changed"}),
                 )
-                subprocess.run(["bash", "-n", p.ROOT / script], check=True)
+                subprocess.run(["bash", "-n", p.SCRIPTS / script], check=True)
 
     def test_seed_uses_locked_wheels_and_caches_build_requirements(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -176,7 +176,9 @@ class ProjectTests(unittest.TestCase):
             uv.chmod(0o700)
             seed = root / "seed"
             subprocess.run(
-                ["bash", p.ROOT / "check_image.sh", "seed", seed], cwd=root, check=True
+                ["bash", p.SCRIPTS / "check_image.sh", "seed", seed],
+                cwd=root,
+                check=True,
             )
             self.assertEqual(
                 (root / "commands").read_text().splitlines(),
@@ -204,7 +206,7 @@ class ProjectTests(unittest.TestCase):
                     "-c",
                     command,
                     "verify",
-                    p.ROOT / "install_uv.sh",
+                    p.SCRIPTS / "install_uv.sh",
                     root / "uv",
                 ],
                 cwd=root,

@@ -100,7 +100,7 @@ class Simulated:
 
 class AllocatorTests(unittest.TestCase):
     def test_cli_rejects_invalid_requests_before_auth(self):
-        cli = Path(__file__).resolve().parents[1] / "bin/allocate"
+        cli = Path(__file__).resolve().parents[1] / "allocator/cli.py"
         for options in (
             "cpu --flex",
             "cpu --region us-east1-a",

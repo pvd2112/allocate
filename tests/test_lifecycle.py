@@ -9,8 +9,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import ssh_config
-from allocator import leases, pricing
+from allocator import leases, pricing, ssh_config
 from allocator import lifecycle as lc
 from allocator.ownership import owner_id
 
@@ -203,18 +202,20 @@ class LifecycleTests(unittest.TestCase):
         vm = self.vm
         vm["scheduling"]["provisioningModel"] = "FLEX_START"
         with patch.object(lc.time, "time", return_value=108):
-            self.assertEqual(
-                lc.time_detail(self.cloud, vm, "FLEX_START"), "01:00:00 left"
-            )
+            self.assertEqual(lc.time_left(self.cloud, []), 0)
             vm["lastStartTimestamp"] = at(100)
             vm["scheduling"]["maxRunDuration"]["seconds"] = "5"
-            self.assertEqual(
-                lc.time_detail(self.cloud, vm, "FLEX_START"), "limit reached"
-            )
+            self.assertEqual(lc.time_left(self.cloud, []), 0)
             del vm["scheduling"]["maxRunDuration"]
-            self.assertEqual(
-                lc.time_detail(self.cloud, vm, "FLEX_START"), "time unavailable"
-            )
+            self.assertEqual(lc.time_left(self.cloud, []), 1)
+        self.assertEqual(
+            self.output.getvalue().splitlines(),
+            [
+                "cpu  Flex-start · 01:00:00 left",
+                "cpu  Flex-start · limit reached",
+                "cpu  Flex-start · time unavailable",
+            ],
+        )
 
     def test_pause_retry_and_restart(self):
         vm = self.vm

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from allocator import progress
 
-SYNC = Path(__file__).resolve().parents[1] / "sync_environment.sh"
+SYNC = Path(__file__).resolve().parents[1] / "allocator/scripts/sync_environment.sh"
 
 
 class SetupOutput(unittest.TestCase):

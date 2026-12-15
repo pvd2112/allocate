@@ -8,7 +8,7 @@ from . import project, worker
 from .cloud import error_message
 
 
-def parser(group):
+def parser(group, *, region_name):
     """Register CPU image lifecycle commands under the Allocate CLI."""
     actions = group.add_subparsers(dest="action", metavar="COMMAND")
 
@@ -33,6 +33,7 @@ def parser(group):
         sub.add_argument("--branch", help="Use a committed branch")
     build.add_argument(
         "--region",
+        type=region_name,
         help="Build and test region (defaults to the first configured region or us-west4)",
     )
     build.add_argument(

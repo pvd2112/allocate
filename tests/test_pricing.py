@@ -296,7 +296,7 @@ class PricingTests(unittest.TestCase):
             self.assertEqual(plan.call_args.args[1].machine, "e2-standard-4")
 
     def test_cli_returns_before_allocation(self):
-        cli = Path(__file__).resolve().parents[1] / "bin/allocate"
+        cli = Path(__file__).resolve().parents[1] / "allocator/cli.py"
         with (
             patch.object(
                 sys,

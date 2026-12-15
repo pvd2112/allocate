@@ -4,13 +4,13 @@
 
 A researcher can request a private Google Cloud worker from an existing Git checkout, run a locked Python environment and keep work across disposable machines using Git and VIPER. The same commands and defaults apply to every project. User-specific launchers, desktop applications, control services and private credentials are outside this product.
 
-The current candidate covers phases 1 through 5. The [onboarding](onboarding.md) and [recovery](recovery.md) checklists link each requirement to its positive and negative tests. The remaining phases define release conditions. A passing source review alone does not authorize a package release.
+The current candidate covers phases 1 through 6. The [onboarding](onboarding.md), [recovery](recovery.md) and [distribution](distribution.md) checklists link each requirement to its positive and negative tests. Phase 7 defines the independent release conditions. A passing source review alone does not authorize a package release.
 
 ## Guarantees
 
 | ID | Required behavior | Implementation |
 | --- | --- | --- |
-| AL-REQ-01 | One command surface for CPU and GPU, with shared planning, receipts, SSH, images, leases and networking. No dependency on any particular checkout or developer account. | [CLI](../bin/allocate), [worker](../allocator/worker.py), [receipt](../allocator/receipt.py) |
+| AL-REQ-01 | One command surface for CPU and GPU, with shared planning, receipts, SSH, images, leases and networking. No dependency on any particular checkout or developer account. | [CLI](../allocator/cli.py), [worker](../allocator/worker.py), [receipt](../allocator/receipt.py) |
 | AL-REQ-02 | Use one resolved project and principal per command. CLI options override repository values, user preferences and the active gcloud context. Defaults fill remaining fields. Reject missing or conflicting identities before provisioning. | [Settings](../allocator/config.py), [Cloud](../allocator/cloud.py) |
 | AL-REQ-03 | Infer checkout and account on first use. Repeating initialization must preserve existing settings. Doctor and plans leave cloud resources unchanged. Administrator setup uses the existing network lifecycle. Existing-only mode refuses a missing gateway. | [Onboarding](../allocator/onboarding.py), [Cloud checks](../allocator/gcp_setup.py), [IAP](../allocator/iap.py), [NAT](../allocator/network.py) |
 | AL-REQ-04 | Pin the selected Git branch to its commit. Preserve local edits on the sender. Use the committed manifests for cache selection and the committed VIPER destination for recovery. | [Git](../allocator/git_access.py), [images](../allocator/project.py), [VIPER](../allocator/viper_setup.py), [recovery](../allocator/preempt.py) |

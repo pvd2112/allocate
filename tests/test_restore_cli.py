@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from allocator import config, onboarding, restore
 
-CLI = Path(__file__).resolve().parents[1] / "bin/allocate"
+CLI = Path(__file__).resolve().parents[1] / "allocator/cli.py"
 
 
 class RestoreCLI(unittest.TestCase):

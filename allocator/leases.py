@@ -11,12 +11,11 @@ import time
 import uuid
 from pathlib import Path
 
-from ssh_config import PREFIX, role
-
 from . import capacity_advisor as advisor
 from . import network, progress
 from .cloud import error_message
 from .ownership import attribute, owner_id, owns
+from .ssh_config import PREFIX, role
 
 STATE = Path.home() / ".local/state/allocate/leases"
 NOTICE_SECONDS = 120

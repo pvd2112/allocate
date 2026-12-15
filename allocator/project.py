@@ -18,7 +18,7 @@ from .cloud import ApiError, error_message
 from .environment import valid_bucket_name
 from .leases import IMAGES, admit, release
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().with_name("scripts")
 STORAGE = "https://storage.googleapis.com/storage/v1/b"
 RECOVERY_PERMISSIONS = (
     "storage.buckets.get",
@@ -305,7 +305,7 @@ def image_spec(cloud, slug, manifests):
         files = {key: manifests[key] for key in MANIFESTS}
     except KeyError as error:
         raise ValueError(f"Missing committed image input {error.args[0]}") from None
-    files.update({path: (ROOT / path).read_bytes() for path in RECIPE})
+    files.update({path: (SCRIPTS / path).read_bytes() for path in RECIPE})
     base = cloud.call("https://compute.googleapis.com/compute/v1/" + IMAGES["cpu"])
     return f"{family}-{digest(base, files)}", base, files
 

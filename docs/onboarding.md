@@ -1,6 +1,6 @@
 # Onboarding verification
 
-Only phases 1 through 4 are in this review. Each row is one decision against the same implementation. The box stays open until the corresponding checks pass and the change receives human approval.
+This checklist covers phases 1 through 4. Each row is one decision against the same implementation. The box stays open until the corresponding checks pass and the change receives human approval.
 
 | Phase | Requirement | Verifier | Review block |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ Run from the checkout with Python, Git, Bash, Ruff and Pyrefly on the path.
 pyrefly check --no-progress-bar allocator
 python3 -B -m unittest discover -s tests -v
 ruff check --select D100 allocator
-ruff check allocator tests ssh_config.py
+ruff check allocator tests tools
 ```
 
-The named tests live in [test_acceptance.py](../tests/test_acceptance.py). To run just the eight contract cases, use `python3 -B -m unittest discover -s tests -v -p test_acceptance.py`. These tests create isolated repositories and simulate cloud operations. A real cloud plan is additional evidence of discovery and placement. Only independent end-to-end runs can establish the [release conditions](contract.md#review-and-release).
+The named tests live in [test_acceptance.py](../tests/test_acceptance.py). To run the acceptance module, including the eight contract cases, use `python3 -B -m unittest discover -s tests -v -p test_acceptance.py`. These tests create isolated repositories and simulate cloud operations. A real cloud plan is additional evidence of discovery and placement. Only independent end-to-end runs can establish the [release conditions](contract.md#review-and-release).

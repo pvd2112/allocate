@@ -12,11 +12,12 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from allocator import __version__, lifecycle, onboarding, restore
 from allocator.config import Settings
 from allocator.examples import EXAMPLES
 from allocator.worker import Source
 
-CLI = Path(__file__).resolve().parents[1] / "bin/allocate"
+CLI = Path(__file__).resolve().parents[1] / "allocator/cli.py"
 FAMILY = "allocate-demo-cpu"
 VALUES = {
     "SAVE_ID": "70c85efa29ad",
@@ -61,14 +62,34 @@ class ExampleInvocations(unittest.TestCase):
         self.cloud.wait.return_value = {}
         stub("config.resolve", self.settings)
         stub("onboarding.repository", REPO)
-        stub("onboarding.run")
+        # Keep the actual command renderers, including their JSON output.
+        stub("onboarding.run").side_effect = onboarding.run
+        self.enterContext(patch.object(onboarding, "Cloud", return_value=self.cloud))
+        for probe in (
+            "git_access.inspect",
+            "gcp_setup.initialize",
+            "onboarding._network",
+            "onboarding._image",
+            "onboarding._remember",
+            "viper_setup.initialize",
+            "viper_setup.inspect",
+        ):
+            stub(probe, [])
         stub("network.ready", False)
         stub("network.setup", True)
         stub("lifecycle.local_name")
+        for name in ("status", "time_left", "cost"):
+            handler = getattr(lifecycle, name)
+            stub("lifecycle." + name).side_effect = handler
+        stub("lifecycle.local", {})
+        stub(
+            "lifecycle.inventory",
+            [
+                {"name": name, "zone": "us-east4-a", "status": "PENDING"}
+                for name in ("allocate-cpu-1700000000-42", VALUES["VM_NAME"])
+            ],
+        )
         for target in (
-            "status",
-            "time_left",
-            "cost",
             "save",
             "manage",
             "refresh",
@@ -130,8 +151,22 @@ class ExampleInvocations(unittest.TestCase):
         )
         stub("worker.prepare", self.source)
         self.restored = replace(self.source, recovery=REPO / "recovery.tar.gz")
-        stub("restore.run")
+        stub("restore.run").side_effect = restore.run
         self.saved = {"id": VALUES["SAVE_ID"], "head": "b" * 40, "base": REVISION}
+        stub(
+            "restore.discover",
+            [
+                dict(
+                    self.saved,
+                    compatible=True,
+                    saved="2026-01-01T10:00:00Z",
+                    worker=VALUES["VM_NAME"],
+                    uri="gs://demo/save",
+                )
+            ],
+        )
+        stub("restore._download", self.restored.recovery)
+        stub("recovery.apply", dict(self.saved, changes=1, pointers=2))
         stub("restore.prepare", (self.restored, self.saved))
         stub("worker.package")
         stub("worker.install", [])
@@ -174,6 +209,10 @@ class ExampleInvocations(unittest.TestCase):
     def check_route(self, words):
         """Validate the route, forwarded options and which operations may mutate."""
         command = words[0]
+        if command == "--version":
+            self.client.assert_not_called()
+            self.effects["config.resolve"].assert_not_called()
+            return
         self.effects["config.resolve"].assert_called_once_with(
             gcp_project=words[words.index("--gcp-project") + 1]
             if "--gcp-project" in words
@@ -277,21 +316,26 @@ class ExampleInvocations(unittest.TestCase):
             self.effects["leases.admit"].assert_not_called()
         elif command == "save":
             self.effects["lifecycle.save"].assert_called_once_with(
-                [arg for arg in words[1:] if arg != "--dry-run"],
-                dry_run="--dry-run" in words,
+                [arg for arg in words[1:] if arg != "--plan"],
+                dry_run="--plan" in words,
                 cloud=self.cloud,
             )
-        elif command == "cost":
-            targets = words[1:]
+        elif command in ("status", "time", "cost"):
+            action = "time_left" if command == "time" else command
+            targets = [word for word in words[1:] if word != "--json"]
             seconds = None
             if "--duration" in targets:
-                duration = targets[-1]
+                index = targets.index("--duration")
+                duration = targets[index + 1]
                 seconds = (
                     int(duration[:-1]) * {"m": 60, "h": 3600, "d": 86400}[duration[-1]]
                 )
-                targets = targets[:-2]
-            self.effects["lifecycle.cost"].assert_called_once_with(
-                self.cloud, targets, seconds
+                del targets[index : index + 2]
+            self.effects["lifecycle." + action].assert_called_once_with(
+                self.cloud,
+                targets,
+                *([seconds] if command == "cost" else []),
+                **({"as_json": True} if "--json" in words else {}),
             )
         elif command in ("start", "stop", "release"):
             self.effects["lifecycle.manage"].assert_called_once_with(
@@ -336,10 +380,7 @@ class ExampleInvocations(unittest.TestCase):
                 self.cloud, words[1], words[2] if len(words) > 2 else None
             )
         else:
-            action = "time_left" if command == "time" else command
-            self.effects["lifecycle." + action].assert_called_once_with(
-                self.cloud, words[1:]
-            )
+            self.fail(f"Missing dispatch check for {command}")
         if "--apply" in words:
             self.cloud.call.assert_called_once_with(
                 "/global/images/" + VALUES["IMAGE_NAME"], "DELETE"
@@ -587,14 +628,37 @@ class ExampleInvocations(unittest.TestCase):
             patch.object(sys, "argv", [str(CLI), "cpu", ".", "ubuntu", "--json"]),
             redirect_stdout(io.StringIO()) as out,
             redirect_stderr(io.StringIO()),
-            self.assertRaisesRegex(SystemExit, "bootstrap failed"),
+            self.assertRaises(SystemExit) as stop,
         ):
             runpy.run_path(str(CLI), run_name="__main__")
         self.effects["leases.release"].assert_called_once_with(
             self.cloud, VALUES["VM_NAME"]
         )
         self.effects["lifecycle.connect"].assert_not_called()
-        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(stop.exception.code, 1)
+        self.assertEqual(json.loads(out.getvalue()), {"error": "bootstrap failed"})
+
+    def test_empty_and_missing_monitor_targets(self):
+        """An empty inventory succeeds. An explicit missing worker fails clearly."""
+        self.effects["lifecycle.inventory"].return_value = []
+        for command in ("status", "cost", "time"):
+            for targets in ([], ["gpu"]):
+                with (
+                    self.subTest(command=command, targets=targets),
+                    patch.object(
+                        sys, "argv", ["allocate", command, *targets, "--json"]
+                    ),
+                    redirect_stdout(io.StringIO()) as out,
+                    redirect_stderr(io.StringIO()),
+                ):
+                    if targets:
+                        with self.assertRaises(SystemExit) as stop:
+                            runpy.run_path(str(CLI), run_name="__main__")
+                        self.assertEqual(stop.exception.code, 1)
+                        self.assertIn("gpu", json.loads(out.getvalue())["error"])
+                    else:
+                        runpy.run_path(str(CLI), run_name="__main__")
+                        self.assertEqual(json.loads(out.getvalue()), [])
 
     def test_every_printed_invocation(self):
         """Exercise every distinct printed example through the executable CLI."""
@@ -614,5 +678,18 @@ class ExampleInvocations(unittest.TestCase):
                 except SystemExit as stop:
                     self.assertEqual(stop.code, 0, err.getvalue())
                 self.check_route(words)
-                if "--json" in words and words[0] not in ("init", "doctor", "restore"):
-                    json.loads(out.getvalue())
+                if "--json" in words:
+                    result = json.loads(out.getvalue())
+                    self.assertIsInstance(result, (list, dict))
+                    if words[0] in ("status", "time", "cost"):
+                        self.assertTrue(result)
+                        for row in result:
+                            self.assertIn("name", row)
+                            self.assertIn(
+                                "cost_usd"
+                                if words[0] == "cost"
+                                else "remaining_seconds",
+                                row,
+                            )
+                if words == ["--version"]:
+                    self.assertEqual(out.getvalue(), f"allocate {__version__}\n")

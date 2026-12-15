@@ -2,22 +2,22 @@
 
 Start a private CPU or GPU worker on Google Cloud from a Git checkout. Allocate sends the selected commit over SSH, sets up the Python environment and prints a connection command. A time limit bounds each lease.
 
-This is a source preview. Start with a private development project and a trusted storage bucket. See the [release contract](docs/contract.md) for the verification scope.
+This is an alpha preview for macOS and Linux. Start with a private development project and a trusted storage bucket. The [release contract](docs/contract.md) describes the remaining acceptance tests.
 
 ## Quick start
 
-Use Python 3.11 or newer, Git, OpenSSH and the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install). From this checkout, add the executable to your shell for the current session.
+Install [uv](https://docs.astral.sh/uv/), Git, OpenSSH and the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install). From the root of this preview checkout, install Allocate as an isolated tool. It requires Python 3.11 or later.
 
 ```sh
-export PATH="$PWD/bin:$PATH"
-allocate help
+uv tool install .
+allocate --version
 ```
 
-Change to your project’s Git checkout. Allocate reads your active gcloud account and project. If you already use gcloud with a prepared project, skip straight to the checks.
+If your shell cannot find `allocate`, run `uv tool update-shell` and open a new terminal. You can now work outside this checkout. To install a wheel instead, pass its path to `uv tool install`.
+
+Change to the Git project you want to run. Allocate infers the repository, active gcloud account and cloud project. If you already have access to a prepared project, start with `allocate doctor`. Otherwise, run `allocate init` first.
 
 ```sh
-allocate init --plan
-allocate init
 allocate doctor
 allocate cpu --spot --duration 8h --plan
 ```
@@ -37,6 +37,17 @@ ssh gpu
 ```
 
 The SSH shortcut lives on the computer that ran Allocate. To connect from another computer, run `allocate ssh cpu` or `allocate ssh gpu` there. For multiple matching workers, supply the full name shown by `allocate status`.
+
+## Check your workers
+
+```sh
+allocate status
+allocate cost gpu --duration 2h
+allocate time --json
+allocate help cost
+```
+
+Run `allocate help` for the command list. Every command has examples. For nested commands, try `allocate help image inspect`. See [command output](docs/distribution.md#command-output) for scripting and exit codes.
 
 ## What gets copied
 
@@ -89,7 +100,7 @@ Explicit arguments take precedence over repository settings, then user settings,
 
 Use `allocate init --viper --plan` to preview private storage setup. Run `allocate init --viper` to create missing storage and configuration. Existing `viper.toml` settings remain authoritative. Review and commit the file before launching. Run `allocate doctor viper` on the worker to check its effective permissions.
 
-From the same checkout on your laptop, release today's worker and resume on a fresh one tomorrow. Release saves first. To take an extra snapshot while you work, run `allocate save cpu` from the laptop or `allocate save` on the worker.
+From the same checkout on your laptop, release today's worker and resume on a fresh one tomorrow. Release saves first. Preview a snapshot with `allocate save cpu --plan`. To take an extra snapshot while you work, run `allocate save cpu` from the laptop or `allocate save` on the worker.
 
 ```sh
 allocate release cpu
@@ -111,10 +122,18 @@ If a release stops, the worker can still incur charges. Resolve the reported pro
 
 ## Verification
 
+Run the following from a clean checkout with Python 3.11 or newer, Git, Bash, uv, Ruff and Pyrefly.
+
 ```sh
 python3 -B -m unittest discover -s tests
-ruff check allocator tests ssh_config.py
-pyrefly check allocator
+ruff check allocator tests tools
+pyrefly check allocator tools
+uv build
+python3 -B tools/check_install.py dist/*.whl
 ```
 
-The tests use disposable Git checkouts and simulated provider responses. See the [onboarding checklist](docs/onboarding.md) for the behaviors under review and the boundaries of those checks.
+The tests use disposable Git checkouts and simulated cloud responses. The [installation check](docs/distribution.md) installs the wheel offline and exercises the worker payload outside the checkout.
+
+## License
+
+[MIT](LICENSE)

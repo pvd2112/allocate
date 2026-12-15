@@ -4,7 +4,7 @@ Use a committed VIPER GCS destination and keep the original launch branch availa
 
 | Goal | Command |
 | --- | --- |
-| Check what a running worker can save | `allocate save cpu --dry-run` |
+| Check what a running worker can save | `allocate save cpu --plan` |
 | Take a snapshot from that worker | `allocate save` |
 | Save and retire from the launch computer | `allocate release cpu` |
 | Find saves on the current branch | `allocate restore --list` |

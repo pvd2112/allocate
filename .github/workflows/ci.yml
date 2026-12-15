@@ -1,0 +1,40 @@
+name: Verify Allocate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10"
+          enable-cache: false
+      - name: Check the source
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        run: |
+          uvx ruff@0.17.3 check allocator tests tools
+          uvx pyrefly@1.4.0 check --no-progress-bar allocator tools
+      - run: python -B -m unittest discover -s tests
+      - name: Build the source distribution and install its wheel offline
+        run: |
+          uv build
+          python -B tools/check_install.py dist/*.whl

@@ -1,10 +1,12 @@
 """Discover the current checkout and share checks between init and doctor."""
 
 import json
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from . import config, gcp_setup, git_access, iap, network, viper_setup, worker
@@ -29,7 +31,11 @@ def _finding(name, detail, status="ok", fix=""):
 
 def _identity(args, settings, repo, interactive):
     """Use native gcloud sign-in and project discovery only during interactive init."""
-    if not interactive or not shutil.which("gcloud"):
+    if (
+        not interactive
+        or (settings.project and settings.account)
+        or not shutil.which("gcloud")
+    ):
         return settings
     if not settings.account and input("Sign in with gcloud? [y/N] ").lower() in {
         "y",
@@ -38,33 +44,38 @@ def _identity(args, settings, repo, interactive):
         subprocess.run(["gcloud", "auth", "login"], check=True)
         settings = config.resolve(gcp_project=args.gcp_project, repository=repo)
     if settings.account and not settings.project:
-        projects = subprocess.check_output(
-            [
-                "gcloud",
-                "projects",
-                "list",
-                "--account=" + settings.account,
-                "--format=value(projectId)",
-                "--quiet",
-            ],
-            text=True,
-            timeout=30,
-        ).splitlines()
+        try:
+            projects = subprocess.check_output(
+                [
+                    "gcloud",
+                    "projects",
+                    "list",
+                    "--account=" + settings.account,
+                    "--format=value(projectId)",
+                    "--quiet",
+                ],
+                text=True,
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            ).splitlines()
+        except subprocess.CalledProcessError:
+            # Some institutions permit project access but restrict enumeration.
+            # Keep the signed-in account and offer an explicit project below.
+            return settings
         if projects:
             chosen = projects[0]
             if len(projects) > 1:
                 print("Available projects", *projects, sep="\n  ")
                 chosen = input("Google Cloud project ID: ").strip()
                 if chosen not in projects:
-                    raise ValueError("Choose a project listed by gcloud.")
-            settings = config.resolve(gcp_project=chosen, repository=repo)
+                    return settings
+            settings = replace(settings, project=chosen, project_override=True)
     return settings
 
 
 def _remember(settings, repo, apply):
     """Persist only a project chosen outside the active configuration."""
-    if config.resolve(repository=repo).project == settings.project:
-        return []
     path = Path.home() / ".config/allocate/config.toml"
     if path.exists() or (repo and (repo / "allocate.toml").exists()):
         return [
@@ -127,9 +138,12 @@ def _network(cloud, apply):
                 _finding(region, route.get("nat") or "Ephemeral NAT on demand")
             )
         except ERRORS as exc:
-            results.append(
-                _finding(region, str(exc), "error", f"allocate nat inspect {region}")
+            fix = (
+                "allocate doctor network"
+                if cloud.settings.project_override
+                else f"allocate nat inspect {region}"
             )
+            results.append(_finding(region, str(exc), "error", fix))
     return results
 
 
@@ -158,17 +172,39 @@ def _image(repo, cloud):
         ]
 
 
-def _emit(rows, as_json):
+def _project_advice(text, project):
+    """Keep follow-up commands on the selected project even when init fails."""
+    if "--gcp-project" in text:
+        return text
+    return re.sub(
+        r"\ballocate (?:init --(?:admin|viper|plan)|doctor (?:gcp|network|viper|image))\b",
+        rf"\g<0> --gcp-project {project}",
+        text,
+    )
+
+
+def _emit(rows, as_json, *, next_step=""):
     """Report every check, retaining actionable errors even in a partial run."""
     passed = all(row["status"] != "error" for row in rows)
     if as_json:
         print(json.dumps({"ok": passed, "checks": rows}, indent=2))
     else:
         labels = {"ok": "✓", "warning": "!", "error": "×"}
+        enabled = [
+            row["name"]
+            for row in rows
+            if row["name"] in gcp_setup.SERVICES and row["status"] == "ok"
+        ]
         for row in rows:
+            if row["name"] in enabled:
+                if row["name"] != enabled[0]:
+                    continue
+                row = _finding("Google Cloud APIs", f"{len(enabled)} enabled")
             print(f"{labels[row['status']]} {row['name']:<19} {row['detail']}")
             if row.get("fix"):
                 print("  " + row["fix"])
+        if next_step and all(row["status"] == "ok" for row in rows):
+            print(f"\nPreview a worker with {next_step}")
     return 0 if passed else 1
 
 
@@ -186,7 +222,9 @@ def configuration_error(error, as_json):
     if isinstance(error, subprocess.TimeoutExpired):
         return _emit([_auth_timeout(error)], as_json)
     if isinstance(error, config.ContextError):
-        return _emit([_finding("Google Cloud", str(error), "error", error.fix)], as_json)
+        return _emit(
+            [_finding("Google Cloud", str(error), "error", error.fix)], as_json
+        )
     return _emit(
         [
             _finding(
@@ -321,14 +359,37 @@ def run(args, settings, repo):
         else:
             check("VIPER", "allocate doctor viper", viper_setup.inspect, repo, cloud)
     if repo and section in (None, "image"):
-        check("Image", "allocate image list", _image, repo, cloud)
-    if initialize and (args.gcp_project or interactive) and (ready or not apply):
+        fix = (
+            "allocate doctor image"
+            if settings.project_override
+            else "allocate image list"
+        )
+        check("Image", fix, _image, repo, cloud)
+    if (
+        initialize
+        and settings.project_override
+        and all(row["status"] != "error" for row in rows)
+    ):
         check(
             "Defaults",
             "allocate init --plan",
             _remember,
             settings,
             repo,
-            apply and ready,
+            apply,
         )
-    return _emit(rows, args.json)
+    if settings.project_override:
+        rows = [
+            {
+                **row,
+                "detail": _project_advice(row["detail"], settings.project),
+                "fix": _project_advice(row.get("fix", ""), settings.project),
+            }
+            for row in rows
+        ]
+    next_step = ""
+    if section is None and (apply or not initialize):
+        next_step = "allocate cpu --plan"
+        if not initialize and settings.project_override:
+            next_step += f" --gcp-project {settings.project}"
+    return _emit(rows, args.json, next_step=next_step)
